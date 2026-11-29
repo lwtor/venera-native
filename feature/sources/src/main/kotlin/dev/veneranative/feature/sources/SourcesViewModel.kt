@@ -10,9 +10,17 @@ import dev.veneranative.data.source.SourceCatalogRepository
 import dev.veneranative.data.source.SourceCatalogResult
 import dev.veneranative.data.settings.ScreenPreferenceRepository
 import dev.veneranative.data.comic.ComicCatalog
+import dev.veneranative.data.comic.ComicAvailabilityReport
+import dev.veneranative.data.comic.ComicAvailabilityRequest
+import dev.veneranative.data.comic.ComicAvailabilityRow
+import dev.veneranative.data.comic.ComicAvailabilityState
+import dev.veneranative.data.comic.ComicScanPhase
 import dev.veneranative.data.comic.CatalogComicMatch
-import dev.veneranative.data.comic.CatalogComicSearchRow
 import dev.veneranative.data.comic.CatalogProbeFailureStage
+import dev.veneranative.data.comic.MAX_COMIC_ALIASES
+import dev.veneranative.data.comic.TitleRelevance
+import dev.veneranative.data.comic.aliasMemoryKey
+import dev.veneranative.data.comic.parseComicAliases
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -52,6 +60,8 @@ class SourcesViewModel(
     private var catalogHistoryLoaded = false
     private var catalogJob: Job? = null
     private var comicSearchJob: Job? = null
+    private var comicAliasMemoryJob: Job? = null
+    private var comicAliasesEdited = false
     private var configurationGeneration = 0L
     private var settingsSaveJob: Job? = null
 
@@ -88,7 +98,23 @@ class SourcesViewModel(
                 catalogEdited = true
                 catalogJob?.cancel()
                 cancelComicSearch()
-                _state.update { it.copy(catalogLocation = action.value, catalogStatus = CatalogStatus.Idle, catalogEntries = emptyList()) }
+                _state.update {
+                    it.copy(
+                        catalogLocation = action.value,
+                        catalogStatus = CatalogStatus.Idle,
+                        catalogEntries = emptyList(),
+                        comicQuery = "",
+                        comicAliases = "",
+                        comicAliasesEdited = false,
+                        comicAliasMemory = emptyList(),
+                        comicSearchRows = emptyList(),
+                        comicSearchPerformed = false,
+                        comicScanPhase = null,
+                        comicScanTimedOut = false,
+                        comicAuthorSearchIncomplete = false,
+                        comicScanAnchors = emptyList(),
+                    )
+                }
             }
 
             is SourcesAction.SelectCatalogLocation -> {
@@ -100,6 +126,16 @@ class SourcesViewModel(
                         catalogLocation = action.value,
                         catalogStatus = CatalogStatus.Idle,
                         catalogEntries = emptyList(),
+                        comicQuery = "",
+                        comicAliases = "",
+                        comicAliasesEdited = false,
+                        comicAliasMemory = emptyList(),
+                        comicSearchRows = emptyList(),
+                        comicSearchPerformed = false,
+                        comicScanPhase = null,
+                        comicScanTimedOut = false,
+                        comicAuthorSearchIncomplete = false,
+                        comicScanAnchors = emptyList(),
                     )
                 }
                 refreshCatalog()
@@ -118,21 +154,38 @@ class SourcesViewModel(
 
             is SourcesAction.ComicQueryChanged -> {
                 comicSearchJob?.cancel()
+                comicAliasMemoryJob?.cancel()
+                comicAliasesEdited = false
                 _state.update {
                     it.copy(
                         comicQuery = action.query,
+                        comicAliases = "",
+                        comicAliasesEdited = false,
+                        comicAliasMemory = emptyList(),
                         comicSearchRows = emptyList(),
                         comicSearchLoading = false,
                         comicSearchPerformed = false,
+                        comicScanPhase = null,
+                        comicScanTimedOut = false,
+                        comicAuthorSearchIncomplete = false,
+                        comicScanAnchors = emptyList(),
                     )
                 }
+                loadComicAliasMemory(action.query.trim())
             }
 
-            SourcesAction.SearchCatalogForComic -> searchCatalogForComic()
+            is SourcesAction.ComicAliasesChanged -> {
+                comicAliasesEdited = true
+                _state.update { it.copy(comicAliases = action.aliases, comicAliasesEdited = true) }
+            }
+
+            SourcesAction.SearchCatalogForComic -> searchComicAvailability()
 
             SourcesAction.EditCatalogComicSearch -> {
                 comicSearchJob?.cancel()
-                _state.update { it.copy(comicSearchPerformed = false, comicSearchLoading = false) }
+                _state.update {
+                    it.copy(comicSearchPerformed = false, comicSearchLoading = false, comicScanPhase = null)
+                }
             }
 
             SourcesAction.CancelCatalogComicSearch -> cancelComicSearch()
@@ -453,11 +506,187 @@ class SourcesViewModel(
         _state.update {
             it.copy(
                 comicSearchLoading = false,
+                comicScanPhase = null,
                 comicSearchRows = it.comicSearchRows.map { row ->
-                    if (row.isLoading) row.copy(isLoading = false, isCancelled = true) else row
+                    if (row.state == ComicAvailabilityState.Searching ||
+                        row.state == ComicAvailabilityState.Verifying
+                    ) {
+                        row.copy(state = ComicAvailabilityState.Cancelled)
+                    } else {
+                        row
+                    }
                 },
             )
         }
+    }
+
+    private fun loadComicAliasMemory(title: String) {
+        val key = aliasMemoryKey(title) ?: return
+        comicAliasMemoryJob = viewModelScope.launch {
+            delay(ALIAS_MEMORY_READ_DELAY_MILLIS)
+            val remembered = readComicAliasMemoryByKey(key)
+            if (_state.value.comicQuery.trim() == title && !comicAliasesEdited) {
+                _state.update { it.copy(comicAliasMemory = remembered) }
+            }
+        }
+    }
+
+    /**
+     * Runs the availability scan for the typed title.
+     *
+     * Remembered aliases are added only while the alias field was never edited: once the user has
+     * changed it, the field is exactly what they asked for, including an empty field that should
+     * forget the remembered aliases for this title.
+     */
+    private fun searchComicAvailability() {
+        val query = _state.value.comicQuery.trim()
+        val comicCatalog = comicCatalog ?: return
+        if (query.isBlank() || _state.value.catalogStatus != CatalogStatus.Ready) return
+        comicSearchJob?.cancel()
+        comicAliasMemoryJob?.cancel()
+        val entries = _state.value.catalogEntries
+        val typedAliases = parseComicAliases(_state.value.comicAliases, query)
+        val initialState = _state.value
+        _state.update {
+            it.copy(
+                comicSearchLoading = true,
+                comicSearchRows = entries.map { entry ->
+                    ComicAvailabilityRow(
+                        source = entry,
+                        installed = initialState.installedSourceFor(entry) != null,
+                    )
+                },
+                comicSearchPerformed = true,
+                comicScanPhase = ComicScanPhase.Searching,
+                comicScanTimedOut = false,
+                comicAuthorSearchIncomplete = false,
+                comicScanAnchors = emptyList(),
+                message = null,
+            )
+        }
+        comicSearchJob = viewModelScope.launch {
+            val remembered = if (comicAliasesEdited) emptyList() else readComicAliasMemory(query)
+            val aliases = mergeComicAliases(typedAliases, remembered, query)
+            _state.update { current ->
+                if (current.comicQuery.trim() != query) current
+                else current.copy(
+                    comicAliases = aliases.joinToString(" / "),
+                    comicAliasMemory = remembered,
+                )
+            }
+            persistComicAliases(query, aliases)
+            val report = try {
+                comicCatalog.scanComicAvailability(
+                    request = ComicAvailabilityRequest(
+                        title = query,
+                        aliases = aliases,
+                        catalogEntries = entries,
+                    ),
+                    onRow = { row ->
+                        _state.update { current ->
+                            if (current.comicQuery.trim() != query) current
+                            else current.copy(comicSearchRows = current.comicSearchRows.upsert(row))
+                        }
+                    },
+                    onPhase = { phase ->
+                        _state.update { current ->
+                            if (current.comicQuery.trim() != query) current
+                            else current.copy(
+                                comicScanPhase = phase,
+                                comicSearchLoading = phase != ComicScanPhase.Complete,
+                            )
+                        }
+                    },
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _state.update { current ->
+                    if (current.comicQuery.trim() != query) current
+                    else current.copy(
+                        comicSearchLoading = false,
+                        comicScanPhase = ComicScanPhase.Complete,
+                        comicSearchRows = current.comicSearchRows.map { row ->
+                            if (row.state == ComicAvailabilityState.Searching ||
+                                row.state == ComicAvailabilityState.Verifying
+                            ) {
+                                row.copy(
+                                    state = ComicAvailabilityState.Failed,
+                                    failureStage = CatalogProbeFailureStage.Search,
+                                )
+                            } else {
+                                row
+                            }
+                        },
+                    )
+                }
+                return@launch
+            }
+            _state.update { current ->
+                if (current.comicQuery.trim() != query) current
+                else current.copy(
+                    comicSearchLoading = false,
+                    comicSearchRows = report.rows,
+                    comicScanPhase = report.phase,
+                    comicScanTimedOut = report.timedOut,
+                    comicAuthorSearchIncomplete = report.authorSearchIncomplete,
+                    comicScanAnchors = report.authorAnchors,
+                )
+            }
+        }
+    }
+
+    private suspend fun readComicAliasMemory(title: String): List<String> =
+        readComicAliasMemoryByKey(aliasMemoryKey(title))
+
+    private suspend fun readComicAliasMemoryByKey(key: String?): List<String> {
+        if (key == null) return emptyList()
+        val preferences = screenPreferences ?: return emptyList()
+        val encoded = try {
+            preferences.get(COMIC_ALIAS_KEY_PREFIX + key)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+        return decodeComicAliases(encoded)
+    }
+
+    private suspend fun persistComicAliases(title: String, aliases: List<String>) {
+        val key = aliasMemoryKey(title) ?: return
+        preferenceWriteMutex.withLock {
+            try {
+                val preferences = screenPreferences ?: return@withLock
+                if (aliases.isEmpty()) {
+                    preferences.remove(COMIC_ALIAS_KEY_PREFIX + key)
+                } else {
+                    preferences.put(COMIC_ALIAS_KEY_PREFIX + key, encodeComicAliases(aliases))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Alias memory is an accelerant, not required for the scan that already started.
+            }
+        }
+    }
+
+    private fun List<ComicAvailabilityRow>.upsert(row: ComicAvailabilityRow): List<ComicAvailabilityRow> {
+        val index = indexOfFirst {
+            it.source.scriptUrl == row.source.scriptUrl && it.source.catalogLocation == row.source.catalogLocation
+        }
+        if (index < 0) return this + row
+        return toMutableList().also { it[index] = row }
+    }
+
+    private fun installComicMatch(match: CatalogComicMatch) {
+        val entry = match.source
+        if (entry.catalogLocation == null || _state.value.installing) return
+        val installed = _state.value.sources.firstOrNull { it.sourceId == match.comic.key.sourceId }
+        if (installed != null && installed.catalogLocation == entry.catalogLocation && installed.version == entry.version) {
+            _state.update { it.copy(message = "此漫画源已安装。请从已安装列表打开或切换来源。") }
+            return
+        }
+        install(entry.scriptUrl, entry.catalogLocation, expectedSourceId = match.comic.key.sourceId)
     }
 
     private fun refresh() {
@@ -562,67 +791,6 @@ class SourcesViewModel(
         }
     }
 
-    private fun searchCatalogForComic() {
-        val query = _state.value.comicQuery.trim()
-        val comicCatalog = comicCatalog ?: return
-        if (query.isBlank() || _state.value.catalogStatus != CatalogStatus.Ready) return
-        comicSearchJob?.cancel()
-        val entries = _state.value.catalogEntries
-        _state.update {
-            it.copy(
-                comicSearchLoading = true,
-                comicSearchRows = entries.map { CatalogComicSearchRow(it) },
-                comicSearchPerformed = true,
-                message = null,
-            )
-        }
-        comicSearchJob = viewModelScope.launch {
-            val report = try {
-                comicCatalog.searchCatalog(
-                    query = query,
-                    entries = entries,
-                    onSourceResult = { result ->
-                        _state.update { current ->
-                            if (current.comicQuery.trim() != query) current
-                            else current.copy(comicSearchRows = current.comicSearchRows.replaceSearchRow(result))
-                        }
-                    },
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                dev.veneranative.data.comic.CatalogComicSearchReport(
-                    rows = entries.map {
-                        CatalogComicSearchRow(it, isLoading = false, failureStage = CatalogProbeFailureStage.Search)
-                    },
-                )
-            }
-            _state.update { current ->
-                if (current.comicQuery.trim() != query) current
-                else current.copy(
-                    comicSearchLoading = false,
-                    comicSearchRows = report.rows,
-                )
-            }
-        }
-    }
-
-    private fun List<CatalogComicSearchRow>.replaceSearchRow(result: CatalogComicSearchRow): List<CatalogComicSearchRow> =
-        map { row ->
-            if (row.source.scriptUrl == result.source.scriptUrl && row.source.catalogLocation == result.source.catalogLocation) result else row
-        }
-
-    private fun installComicMatch(match: CatalogComicMatch) {
-        val entry = match.source
-        if (entry.catalogLocation == null || _state.value.installing) return
-        val installed = _state.value.sources.firstOrNull { it.sourceId == match.comic.key.sourceId }
-        if (installed != null && installed.catalogLocation == entry.catalogLocation && installed.version == entry.version) {
-            _state.update { it.copy(message = "此漫画源已安装。请从已安装列表打开或切换来源。") }
-            return
-        }
-        install(entry.scriptUrl, entry.catalogLocation, expectedSourceId = match.comic.key.sourceId)
-    }
-
     private fun setEnabled(sourceId: SourceId, enabled: Boolean) {
         if (sourceId in _state.value.busySourceIds) return
 
@@ -660,10 +828,14 @@ class SourcesViewModel(
 
 private const val CATALOG_LOCATION_KEY = "sources.catalog.location"
 private const val CATALOG_HISTORY_KEY = "sources.catalog.history"
+private const val COMIC_ALIAS_KEY_PREFIX = "sources.comic.aliases."
 private const val MAX_CATALOG_HISTORY = 10
 
 /** Long enough to fold a burst of typing into one write, short enough to feel immediate. */
 private const val SETTINGS_SAVE_QUIET_MILLIS = 350L
+
+/** Avoids probing storage for every keystroke while the title is still being typed. */
+private const val ALIAS_MEMORY_READ_DELAY_MILLIS = 300L
 
 private fun rememberCatalogLocation(history: List<String>, location: String): List<String> =
     (listOf(location.trim()) + history.filterNot { it.trim() == location.trim() })
@@ -675,6 +847,31 @@ private fun mergeCatalogHistory(primary: List<String>, secondary: List<String>):
 
 private fun encodeCatalogHistory(history: List<String>): String =
     JsonArray(history.map(::JsonPrimitive)).toString()
+
+private fun mergeComicAliases(
+    typed: List<String>,
+    remembered: List<String>,
+    primary: String,
+): List<String> {
+    val primaryKey = TitleRelevance.normalizeTitle(primary)
+    return (typed + remembered)
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .filter { TitleRelevance.normalizeTitle(it) != primaryKey }
+        .distinctBy(TitleRelevance::normalizeTitle)
+        .take(MAX_COMIC_ALIASES)
+}
+
+private fun encodeComicAliases(aliases: List<String>): String =
+    JsonArray(aliases.map(::JsonPrimitive)).toString()
+
+private fun decodeComicAliases(encoded: String): List<String> = runCatching {
+    Json.parseToJsonElement(encoded).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .distinctBy(TitleRelevance::normalizeTitle)
+        .take(MAX_COMIC_ALIASES)
+}.getOrDefault(emptyList())
 
 private fun decodeCatalogHistory(encoded: String): List<String> = runCatching {
     Json.parseToJsonElement(encoded).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }

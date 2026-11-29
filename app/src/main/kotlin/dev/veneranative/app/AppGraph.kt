@@ -154,6 +154,7 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
     private val authProvider = host.authProvider
     private val diskCache = host.diskCache
     private val imagePipeline = host.imagePipeline
+    private val pageImageSizer = CoilPageImageSizer(imagePipeline)
     val imageLoader = host.imageLoader
     private val runtime = QuickJsRuntime(
         hostApi = SourceNetworkHostApi(network), appLocale = Locale.getDefault().toString(),
@@ -203,6 +204,8 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
         }, includeComicIdsInFailureDiagnostics = debugNetworkTraceEnabled,
             onSourceDataChanged = sourcePrivateSettings::writeSourceData),
         probeRuntime = runtime,
+        pageImageSizer = pageImageSizer,
+        onProbeDisposed = { probeSourceId -> network.clearSource(probeSourceId) },
         onDiscoveryTiming = { sourceCount, installMillis, capabilityMillis ->
             localSearchStartupLog?.append(
                 "stage=source_discovery sources=$sourceCount installedMs=$installMillis capabilitiesMs=$capabilityMillis",
@@ -218,7 +221,7 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
         )
     }
     private val sourcePageProvider: PageProvider = SourcePageProvider(
-        catalog, CoilPageImageSizer(imagePipeline), prefetchScope = scope,
+        catalog, pageImageSizer, prefetchScope = scope,
     )
     private val sourceChapterListCache =
         java.util.concurrent.ConcurrentHashMap<ComicKey, Pair<Long, List<dev.veneranative.core.model.Chapter>>>()

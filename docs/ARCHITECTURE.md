@@ -47,7 +47,7 @@ S4-10C2：core:image 增 ComicResourceStore 与 PersistentComicCoverStorage，�
 
 S4-10C3：data:collection 通过 CollectionRecordStore 读取独立漫画资料/分版本目录，旧字段作为排序与旧备份兼容投影；ComicCoverStorage 只依赖 core:model 纯契约，由 AppGraph 注入 core:image 实现，未新增 data:collection → core:image 依赖。App 转发生命周期，仓库维护前台检查循环（立即/15分钟、12h过期、二并发、15分钟失败退避）。成功详情更新资料并异步保留封面，失败保留旧内容；封面取得时间作为图片请求版本触发重载。备份传公开资料/时间，不传文件路径或二进制，恢复后重新检查资源。具体存储与兼容规则见 ADR-0015。
 
-来源管理：`data:source` 在安装、覆盖、启停、移除及排序成功后发布单调递增的变更版本；覆盖保留来源启停状态，来源索引记录目录地址和用户顺序（旧记录按索引现有次序兼容），`feature:sources` 仅对同目录同一来源检测版本更新。目录历史在对话框中添加或切换，页面只展示当前目录。已安装来源列表只呈现启停开关与顺序，长按卡片原地拖拽排序；账号与脚本设置、更新、移除位于独立的 `SourceSettings` 二级路由页。按漫画试搜位于独立全屏路由；试搜包保留脚本声明 key，同时使用随机临时运行时 ID 隔离会话、Cookie 和私有状态；逐来源复用聚合搜索请求和结果展示，完成一源即呈现，并提供来源添加/更新/切换操作。脚本准备、安装、搜索和超时失败按阶段报告。在线登录检测由 ViewModel 按 sourceId 去重，展开后台触发；密码登录凭据作为独立的来源私有记录，通过 Android Keystore AES-GCM 加密，不传入脚本设置或 saveData，卸载时清除。`data:comic` 保持仓库顺序，搜索聚合页据此排列来源结果。
+来源管理：`data:source` 在安装、覆盖、启停、移除及排序成功后发布单调递增的变更版本；覆盖保留来源启停状态，来源索引记录目录地址和用户顺序（旧记录按索引现有次序兼容），`feature:sources` 仅对同目录同一来源检测版本更新。目录历史在对话框中添加或切换，页面只展示当前目录。已安装来源列表只呈现启停开关与顺序，长按卡片原地拖拽排序；账号与脚本设置、更新、移除位于独立的 `SourceSettings` 二级路由页。按漫画查找来源改为跨来源可用性扫描，位于独立全屏路由：标题相关性过滤（归一化 + 精确/包含/编辑距离/LCS/bigram）决定各源候选是否值得验证，“可用”需通过详情、章节与首图三重验证，不以搜索命中代替可用性；主标题未命中时最多重试两个本地记忆别名，强匹配后可用作者名在其他源反查译名作品。扫描逐源流式报告搜索/验证/作者阶段与失败环节，支持取消和总时限。探测包保留脚本声明 key，同时使用随机临时运行时 ID 隔离会话、Cookie 和私有状态，结束、取消或超时后卸载并清理；未安装来源的结果仍可一键添加/更新/切换。在线登录检测由 ViewModel 按 sourceId 去重，展开后台触发；密码登录凭据作为独立的来源私有记录，通过 Android Keystore AES-GCM 加密，不传入脚本设置或 saveData，卸载时清除。`data:comic` 保持仓库顺序，搜索聚合页据此排列来源结果。
 
 ## 3. 当前模块
 
@@ -80,7 +80,7 @@ S4-10C3：data:collection 通过 CollectionRecordStore 读取独立漫画资料/
 | `:feature:explore` | 单源探索：来源与探索页选择、该页的分页内容（列表 / 分区 / 混合三种形状） | Design System、`:data:comic`、`:core:image` |
 | `:feature:search` | 单源搜索和聚合搜索：来源选择、来源能力声明的动态筛选、分页结果、按来源分组预览和隔离错误状态；带可恢复的搜索历史并保存最近来源/聚合/筛选选择。换源搜索复用同一套聚合逻辑与结果列表，区别只是关键词由作品标题种子化、点选结果即打开它自己的详情页，改绑由那一页的「确认换源」完成 | Design System、`:data:comic`、`:data:search`、`:data:settings`、`:core:image` |
 | `:feature:reader` | 阅读器：使用统一 `ChapterRef` 载入页、方向切换、页码、预取及渲染进度；Compose 内管理每页缩放/平移手势状态 | Design System、`:core:model`、`:core:image` |
-| `:feature:sources` | 来源管理：目录与已安装来源管理；可在不安装来源的情况下搜索漫画目录，逐来源展示聚合搜索样式的首屏结果，并只安装选中的来源 | Design System、`:core:model`、`:core:image`（来源搜索封面）、`:data:source`、`:data:comic`、`:data:settings` |
+| `:feature:sources` | 来源管理：目录与已安装来源管理；可在不安装来源的情况下扫描漫画可用性——逐源搜索、标题相关性/别名/作者锚点匹配，并验证详情、章节与首图，只安装或切换到确认可读的来源 | Design System、`:core:model`、`:core:image`（来源搜索封面与首图尺寸）、`:data:source`、`:data:comic`、`:data:settings` |
 | `:source:api` | Runtime、包、调用和结果契约，Feature/Data 使用的 `SourceCore` 五个能力契约，以及上游协议的编解码（`protocol` 包） | `:core:model`、kotlinx.serialization JSON（仅树 API，不用编译器插件） |
 | `:source:core` | `SourceCore` 的引擎实现：读取源声明的能力，把类型化操作映射成上游调用并解析响应。它只依赖 Runtime 契约，因此换引擎不影响它 | `:source:api`、kotlinx.serialization JSON |
 | `:source:engine` | QuickJS 主运行时、受控 Host binding，以及待移除的 AndroidX JavaScriptEngine 兼容实现 | `:source:api`、受控 Host API |
@@ -98,7 +98,7 @@ S1-05 已建立 `:core:image`，S0-06 的解码代码随之从 `:feature:reader`
 （`dev.veneranative.feature.reader.image` → `dev.veneranative.core.image` 的 `tiling` / `decode`
 子包），**类型名与公开签名不变**，因此阅读器 UI 契约不受影响。ADR-0004 记录的这项架构债务已解除。
 
-`:feature:sources` 依赖 `:data:source` 管理安装并依赖 `:data:comic` 试搜来源目录；`:feature:reader` 直接依赖
+`:feature:sources` 依赖 `:data:source` 管理安装并依赖 `:data:comic` 扫描来源目录可用性；`:feature:reader` 直接依赖
 `:data:history` 的 `HistoryRepository`。这是有意的取舍：在只有一个实现、且没有依赖注入框架的情况下，
 再把契约拆成一个只有接口的模块只是形式主义。出现第二个数据实现或引入 DI 时，把契约拆出去并让 Feature
 只依赖契约。

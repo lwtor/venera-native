@@ -5,7 +5,9 @@ import dev.veneranative.core.model.SourceId
 import dev.veneranative.core.model.InstalledSourceConfiguration
 import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
-import dev.veneranative.data.comic.CatalogComicSearchRow
+import dev.veneranative.data.comic.ComicAvailabilityRow
+import dev.veneranative.data.comic.ComicAvailabilityState
+import dev.veneranative.data.comic.ComicScanPhase
 
 /** Everything the sources screen needs to render, including its own empty state. */
 data class SourcesUiState(
@@ -23,9 +25,18 @@ data class SourcesUiState(
     val catalogLocation: String = defaultVeneraSourceCatalogUrl(),
     val catalogHistory: List<String> = emptyList(),
     val comicQuery: String = "",
-    val comicSearchRows: List<CatalogComicSearchRow> = emptyList(),
+    val comicAliases: String = "",
+    /** True once the user touched the alias field, so remembered aliases are no longer merged. */
+    val comicAliasesEdited: Boolean = false,
+    /** Aliases stored for the current title; used when the user leaves the alias field untouched. */
+    val comicAliasMemory: List<String> = emptyList(),
+    val comicSearchRows: List<ComicAvailabilityRow> = emptyList(),
     val comicSearchLoading: Boolean = false,
     val comicSearchPerformed: Boolean = false,
+    val comicScanPhase: ComicScanPhase? = null,
+    val comicScanTimedOut: Boolean = false,
+    val comicAuthorSearchIncomplete: Boolean = false,
+    val comicScanAnchors: List<String> = emptyList(),
     val configuration: InstalledSourceConfiguration? = null,
     val configurationLoading: Boolean = false,
     val accountActionInProgress: Boolean = false,
@@ -60,6 +71,15 @@ data class SourcesUiState(
         } ?: false
 
     val catalogUpdateCount: Int get() = sources.count { catalogUpdateFor(it) != null }
+
+    val comicReadableSourceCount: Int
+        get() = comicSearchRows.count { it.readableCandidates.isNotEmpty() }
+
+    val comicCompletedSourceCount: Int
+        get() = comicSearchRows.count {
+            it.state != ComicAvailabilityState.Searching &&
+                it.state != ComicAvailabilityState.Verifying
+        }
 
 }
 

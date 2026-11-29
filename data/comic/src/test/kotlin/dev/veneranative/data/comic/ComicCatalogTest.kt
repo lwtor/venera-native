@@ -8,9 +8,12 @@ import dev.veneranative.core.model.Comic
 import dev.veneranative.core.model.ComicDetail
 import dev.veneranative.core.model.ComicKey
 import dev.veneranative.core.model.ExploreItem
+import dev.veneranative.core.model.ImageSize
 import dev.veneranative.core.model.InstalledSource
 import dev.veneranative.core.model.PageCursor
+import dev.veneranative.core.model.PageImageSizer
 import dev.veneranative.core.model.PagedResult
+import dev.veneranative.core.model.RemoteChapterId
 import dev.veneranative.core.model.RemoteComicId
 import dev.veneranative.core.model.SourceCapabilities
 import dev.veneranative.core.model.SourceCapability
@@ -30,9 +33,6 @@ import dev.veneranative.source.api.SourceCore
 import dev.veneranative.source.api.SourceOutcome
 import dev.veneranative.source.api.SourceRuntimeError
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -46,70 +46,169 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ComicCatalogTest {
-    @Test fun `catalog search emits each source row without waiting for slower sources`() = runTest {
-        val repo = FakeSourceRepository(emptyList()).apply {
-            probePackage = SourcePackage(SourceId("source-a"), "1", "fixture", "a".repeat(64))
-            probeDelays = mapOf("https://fast.test/source.js" to 10L, "https://slow.test/source.js" to 1_000L)
-        }
-        val core = FakeSourceCore().apply {
-            items = listOf(Comic(ComicKey(SourceId("temporary"), RemoteComicId("1")), "Result"))
-        }
-        val catalog = DefaultComicCatalog(repo, core, RecordingProbeRuntime())
-        val entries = listOf(
-            SourceCatalogEntry("Fast", "source-a", "1", null, "https://fast.test/source.js"),
-            SourceCatalogEntry("Slow", "source-b", "1", null, "https://slow.test/source.js"),
+    @Test fun `availability scan verifies chapters and first image per source`() = runTest {
+        val first = source("source-a")
+        val second = source("source-b")
+        val core = FakeSourceCore(
+            declaredCapabilities = mapOf(
+                first.sourceId to capabilities(SourceCapability.SEARCH),
+                second.sourceId to capabilities(SourceCapability.SEARCH),
+            ),
         )
-        val emitted = mutableListOf<CatalogComicSearchRow>()
-        val search = async { catalog.searchCatalog("query", entries, onSourceResult = emitted::add) }
-
-        runCurrent()
-        advanceTimeBy(10)
-        runCurrent()
-        assertEquals(listOf("Fast"), emitted.map { it.source.name })
-        assertTrue(search.isActive)
-
-        advanceTimeBy(990)
-        runCurrent()
-        val report = search.await()
-        assertEquals(listOf("Fast", "Slow"), emitted.map { it.source.name })
-        assertEquals(2, report.rows.size)
-    }
-
-    @Test fun `catalog search streams ordered source results after bootstrap and always unloads`() = runTest {
-        val repo = FakeSourceRepository(emptyList()).apply {
-            probePackage = SourcePackage(SourceId("source-a"), "1.2", "fixture", "a".repeat(64))
-            probeDelayMillis = 20_000L
-        }
-        val core = FakeSourceCore().apply {
-            items = listOf(
-                Comic(ComicKey(SourceId("temporary"), RemoteComicId("42")), "ナルト"),
-                Comic(ComicKey(SourceId("temporary"), RemoteComicId("43")), "ナルト 外伝"),
+        val found = Comic(ComicKey(first.sourceId, RemoteComicId("1")), "Naruto")
+        core.searchHandler = { request ->
+            SourceOutcome.Success(
+                PagedResult(
+                    items = if (request.sourceId == first.sourceId && request.keyword == "Naruto") listOf(found) else emptyList(),
+                ),
             )
         }
-        val runtime = RecordingProbeRuntime()
-        val entry = SourceCatalogEntry("Source A", "source-a", "1.2", null, "https://example.test/source.js")
-        val catalog = DefaultComicCatalog(repo, core, runtime)
-        val streamedRows = mutableListOf<CatalogComicSearchRow>()
-
-        val report = catalog.searchCatalog(
-            "Naruto",
-            listOf(entry),
-            onSourceResult = streamedRows::add,
+        core.detailHandler = { key ->
+            SourceOutcome.Success(detailFor(Comic(key, "Naruto")))
+        }
+        core.pagesHandler = {
+            SourceOutcome.Success(listOf(SourcePage(0, "https://img.test/1.jpg")))
+        }
+        val phases = mutableListOf<ComicScanPhase>()
+        val streamed = mutableListOf<ComicAvailabilityRow>()
+        val catalog = DefaultComicCatalog(
+            sources = FakeSourceRepository(listOf(first, second)),
+            core = core,
+            pageImageSizer = FakeSizer(),
         )
 
-        assertEquals(2, report.rows.single().comics.size)
-        assertEquals(2, streamedRows.single().comics.size)
-        assertTrue(streamedRows.single().isLoading.not())
-        assertEquals(0, core.detailCalls)
-        assertEquals("ナルト", report.rows.single().comics.first().title)
-        assertEquals(SourceId("source-a"), report.rows.single().comics.first().key.sourceId)
-        assertEquals(runtime.installed.single(), core.requests.single().sourceId)
-        assertTrue(runtime.installed.single() != SourceId("source-a"))
-        assertEquals(SourceId("source-a"), runtime.packages.single().declaredSourceId)
-        assertEquals(runtime.installed.single(), runtime.packages.single().sourceId)
-        assertEquals(runtime.installed, runtime.unloaded)
-        assertEquals(runtime.installed, repo.clearedProbeIds)
-        assertTrue(repo.sources.isEmpty())
+        val report = catalog.scanComicAvailability(
+            ComicAvailabilityRequest("Naruto"),
+            onRow = streamed::add,
+            onPhase = phases::add,
+        )
+
+        assertEquals(
+            listOf(ComicScanPhase.Searching, ComicScanPhase.Verifying, ComicScanPhase.Complete),
+            phases,
+        )
+        assertEquals(2, report.rows.size)
+        val readable = report.rows.single { it.source.key == "source-a" }
+        assertEquals(ComicAvailabilityState.Ready, readable.state)
+        val candidate = readable.candidates.single()
+        assertEquals(1.0, candidate.titleScore, 0.0)
+        assertEquals(ComicVerificationState.Verified, candidate.chapterState)
+        assertEquals(2, candidate.chapterCount)
+        assertEquals(ComicVerificationState.Verified, candidate.pageState)
+        assertTrue(readable.readableCandidates.isNotEmpty())
+        val empty = report.rows.single { it.source.key == "source-b" }
+        assertEquals(ComicAvailabilityState.Ready, empty.state)
+        assertTrue(empty.candidates.isEmpty())
+        assertTrue(streamed.any { row -> row.candidates.any { it.pageState == ComicVerificationState.Verified } })
+    }
+
+    @Test fun `availability scan retries aliases only after the primary misses`() = runTest {
+        val only = source("source-a")
+        val core = FakeSourceCore(
+            declaredCapabilities = mapOf(only.sourceId to capabilities(SourceCapability.SEARCH)),
+        )
+        val translated = Comic(ComicKey(only.sourceId, RemoteComicId("1")), "航海王")
+        core.searchHandler = { request ->
+            SourceOutcome.Success(
+                PagedResult(items = if (request.keyword == "航海王") listOf(translated) else emptyList()),
+            )
+        }
+        core.detailHandler = { key -> SourceOutcome.Success(detailFor(Comic(key, "航海王"))) }
+        core.pagesHandler = { SourceOutcome.Success(listOf(SourcePage(0, "https://img.test/1.jpg"))) }
+        val catalog = DefaultComicCatalog(
+            sources = FakeSourceRepository(listOf(only)),
+            core = core,
+            pageImageSizer = FakeSizer(),
+        )
+
+        val report = catalog.scanComicAvailability(
+            ComicAvailabilityRequest("海贼王", aliases = listOf("航海王")),
+        )
+
+        assertEquals(listOf("海贼王", "航海王"), core.requests.map { it.keyword })
+        val candidate = report.rows.single().candidates.single()
+        assertEquals("航海王", candidate.matchedAlias)
+        assertEquals(ComicTitleMatch.Strong, candidate.match)
+        assertEquals(ComicVerificationState.Verified, candidate.pageState)
+    }
+
+    @Test fun `author anchor connects a translation with no title overlap`() = runTest {
+        val first = source("source-a")
+        val second = source("source-b")
+        val core = FakeSourceCore(
+            declaredCapabilities = mapOf(
+                first.sourceId to capabilities(SourceCapability.SEARCH),
+                second.sourceId to capabilities(SourceCapability.SEARCH),
+            ),
+        )
+        val original = Comic(ComicKey(first.sourceId, RemoteComicId("1")), "海贼王", authors = listOf("尾田荣一郎"))
+        val translated = Comic(ComicKey(second.sourceId, RemoteComicId("9")), "航海王", authors = listOf("尾田荣一郎"))
+        core.searchHandler = { request ->
+            val items = when {
+                request.sourceId == first.sourceId && request.keyword == "海贼王" -> listOf(original)
+                request.sourceId == second.sourceId && request.keyword == "尾田荣一郎" -> listOf(translated)
+                else -> emptyList()
+            }
+            SourceOutcome.Success(PagedResult(items = items))
+        }
+        core.detailHandler = { key ->
+            SourceOutcome.Success(detailFor(Comic(key, if (key.sourceId == second.sourceId) "航海王" else "海贼王")))
+        }
+        core.pagesHandler = { SourceOutcome.Success(listOf(SourcePage(0, "https://img.test/1.jpg"))) }
+        val catalog = DefaultComicCatalog(
+            sources = FakeSourceRepository(listOf(first, second)),
+            core = core,
+            pageImageSizer = FakeSizer(),
+        )
+
+        val report = catalog.scanComicAvailability(ComicAvailabilityRequest("海贼王"))
+
+        assertEquals(listOf("尾田荣一郎"), report.authorAnchors)
+        val row = report.rows.single { it.source.key == "source-b" }
+        assertEquals(ComicResultQuality.AuthorMatched, row.resultQuality)
+        val candidate = row.candidates.single()
+        assertEquals("尾田荣一郎", candidate.authorAnchor)
+        assertEquals("航海王", candidate.comic.title)
+        assertEquals(ComicVerificationState.Verified, candidate.pageState)
+    }
+
+    @Test fun `catalog probes are unloaded and their private state is cleared`() = runTest {
+        val repo = FakeSourceRepository(emptyList()).apply {
+            probePackage = SourcePackage(SourceId("source-a"), "1", "fixture", "a".repeat(64))
+        }
+        val core = FakeSourceCore()
+        core.searchHandler = { request ->
+            SourceOutcome.Success(
+                PagedResult(
+                    items = listOf(
+                        Comic(ComicKey(request.sourceId, RemoteComicId("1")), "Naruto"),
+                    ),
+                ),
+            )
+        }
+        core.detailHandler = { key -> SourceOutcome.Success(detailFor(Comic(key, "Naruto"))) }
+        core.pagesHandler = { SourceOutcome.Success(listOf(SourcePage(0, "https://img.test/1.jpg"))) }
+        val runtime = RecordingProbeRuntime()
+        val disposed = mutableListOf<SourceId>()
+        val entry = SourceCatalogEntry("Source A", "source-a", "1", null, "https://example.test/source.js")
+        val catalog = DefaultComicCatalog(
+            sources = repo,
+            core = core,
+            probeRuntime = runtime,
+            pageImageSizer = FakeSizer(),
+            onProbeDisposed = { disposed += it },
+        )
+
+        val report = catalog.scanComicAvailability(
+            ComicAvailabilityRequest("Naruto", catalogEntries = listOf(entry)),
+        )
+
+        val candidate = report.rows.single().candidates.single()
+        assertEquals(SourceId("source-a"), candidate.comic.key.sourceId)
+        assertEquals(ComicVerificationState.Verified, candidate.pageState)
+        assertEquals(runtime.installed.toSet(), runtime.unloaded.toSet())
+        assertEquals(runtime.installed.toSet(), disposed.toSet())
+        assertEquals(runtime.installed.toSet(), repo.clearedProbeIds.toSet())
     }
 
     @Test fun `list metadata is cached together with tags`() = runTest {
@@ -521,6 +620,9 @@ class ComicCatalogTest {
         var capabilityCalls: Int = 0
         var listInfoCalls = 0
         var listInfoHandler: (suspend (Comic) -> SourceOutcome<Comic>)? = null
+        var searchHandler: (suspend (SearchRequest) -> SourceOutcome<PagedResult<Comic>>)? = null
+        var detailHandler: (suspend (ComicKey) -> SourceOutcome<ComicDetail>)? = null
+        var pagesHandler: (suspend (ChapterKey) -> SourceOutcome<List<SourcePage>>)? = null
         override suspend fun comicListInfo(comic: Comic): SourceOutcome<Comic> {
             listInfoCalls++
             return listInfoHandler?.invoke(comic) ?: super<SourceCore>.comicListInfo(comic)
@@ -546,12 +648,14 @@ class ComicCatalogTest {
 
         override suspend fun search(request: SearchRequest): SourceOutcome<PagedResult<Comic>> {
             requests += request
+            searchHandler?.let { return it(request) }
             error?.let { return SourceOutcome.Failure(it) }
             return SourceOutcome.Success(PagedResult(items = items, next = next))
         }
 
         override suspend fun detail(comicKey: ComicKey): SourceOutcome<ComicDetail> {
             detailCalls++
+            detailHandler?.let { return it(comicKey) }
             return detailResponse
                 ?: SourceOutcome.Failure(SourceRuntimeError.SourceNotLoaded(comicKey.sourceId))
         }
@@ -559,9 +663,27 @@ class ComicCatalogTest {
         override suspend fun chapters(comicKey: ComicKey): SourceOutcome<List<Chapter>> =
             SourceOutcome.Failure(SourceRuntimeError.SourceNotLoaded(comicKey.sourceId))
 
-        override suspend fun pages(chapterKey: ChapterKey): SourceOutcome<List<SourcePage>> =
-            SourceOutcome.Failure(
+        override suspend fun pages(chapterKey: ChapterKey): SourceOutcome<List<SourcePage>> {
+            pagesHandler?.let { return it(chapterKey) }
+            return SourceOutcome.Failure(
                 SourceRuntimeError.SourceNotLoaded(chapterKey.comicKey.sourceId),
             )
+        }
+    }
+
+    private class FakeSizer : PageImageSizer {
+        override suspend fun sizeOf(imageRef: String, sourceId: SourceId): ImageSize =
+            ImageSize(100, 200)
+    }
+
+    private fun detailFor(comic: Comic): ComicDetail {
+        val chapters = listOf("第1话", "第2话").mapIndexed { index, title ->
+            Chapter(
+                key = ChapterKey(comic.key, RemoteChapterId("c$index")),
+                title = title,
+                index = index,
+            )
+        }
+        return ComicDetail(comic = comic, chapters = chapters)
     }
 }

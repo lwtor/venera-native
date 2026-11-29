@@ -2,7 +2,6 @@ package dev.veneranative.data.comic
 
 import dev.veneranative.source.api.CategoryRequest
 import dev.veneranative.core.model.TagNavigation
-import dev.veneranative.core.model.FilterSelection
 import androidx.paging.PagingSource
 import dev.veneranative.core.model.ChapterKey
 import dev.veneranative.core.model.Comic
@@ -11,32 +10,23 @@ import dev.veneranative.core.model.ComicDetail
 import dev.veneranative.core.model.ComicKey
 import dev.veneranative.core.model.ExploreItem
 import dev.veneranative.core.model.InstalledSource
+import dev.veneranative.core.model.PageImageSizer
 import dev.veneranative.core.model.SourceCapabilities
 import dev.veneranative.core.model.SourceCapability
 import dev.veneranative.core.model.SourceId
 import dev.veneranative.core.model.SourcePage
 import dev.veneranative.source.api.ExploreRequest
 import dev.veneranative.data.source.SourceRepository
-import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.source.api.SearchRequest
 import dev.veneranative.source.api.SourceCore
 import dev.veneranative.source.api.SourceOutcome
 import dev.veneranative.source.api.SourceScriptRuntime
-import dev.veneranative.source.api.SourcePackage
-import dev.veneranative.source.api.SourceInstallResult
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.CancellationException
-import java.util.UUID
 
 /**
  * [ComicCatalog] over the installed sources and one [SourceCore].
@@ -54,6 +44,8 @@ class DefaultComicCatalog(
     private val capabilityCacheTtlMillis: Long = DEFAULT_CAPABILITY_CACHE_TTL_MILLIS,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val onDiscoveryTiming: (sourceCount: Int, installMillis: Long, capabilityMillis: Long) -> Unit = { _, _, _ -> },
+    private val pageImageSizer: PageImageSizer? = null,
+    private val onProbeDisposed: (SourceId) -> Unit = {},
 ) : ComicCatalog {
     override fun sourceChanges(): kotlinx.coroutines.flow.Flow<Long> = sources.revision
 
@@ -65,90 +57,17 @@ class DefaultComicCatalog(
 
     override fun category(request: CategoryRequest): PagingSource<PageKey, Comic> = CategoryPagingSource(core, request, ::prepareResultTags)
 
-    override suspend fun searchCatalog(
-        query: String,
-        entries: List<SourceCatalogEntry>,
-        onSourceResult: (CatalogComicSearchRow) -> Unit,
-    ): CatalogComicSearchReport {
-        val keyword = query.trim()
-        if (keyword.isBlank() || entries.isEmpty()) return CatalogComicSearchReport()
-        val runtime = probeRuntime ?: run {
-            val rows = entries.map { CatalogComicSearchRow(it, isLoading = false, failureStage = CatalogProbeFailureStage.RuntimeUnavailable) }
-            rows.forEach(onSourceResult)
-            return CatalogComicSearchReport(rows)
-        }
-        if (!runtime.isSupported()) {
-            val rows = entries.map { CatalogComicSearchRow(it, isLoading = false, failureStage = CatalogProbeFailureStage.RuntimeUnavailable) }
-            rows.forEach(onSourceResult)
-            return CatalogComicSearchReport(rows)
-        }
-        val semaphore = Semaphore(3)
-        val outcomes = coroutineScope {
-            entries.map { entry -> async {
-                val outcome = semaphore.withPermit { probeCatalogEntry(entry, keyword, runtime) }
-                onSourceResult(outcome.toRow(entry))
-                outcome
-            } }.awaitAll()
-        }
-        return CatalogComicSearchReport(
-            rows = entries.zip(outcomes).map { (entry, outcome) -> outcome.toRow(entry) },
-        )
-    }
-
-    private data class CatalogProbeOutcome(
-        val comics: List<Comic> = emptyList(),
-        val failureStage: CatalogProbeFailureStage? = null,
-    ) {
-        fun toRow(entry: SourceCatalogEntry) = CatalogComicSearchRow(
-            source = entry,
-            comics = comics,
-            isLoading = false,
-            failureStage = failureStage,
-        )
-    }
-
-    private suspend fun probeCatalogEntry(
-        entry: SourceCatalogEntry,
-        keyword: String,
-        runtime: SourceScriptRuntime,
-    ): CatalogProbeOutcome = try {
-        withTimeoutOrNull(CATALOG_PROBE_TIMEOUT_MILLIS) {
-            val sourcePackage = sources.packageForProbe(entry.scriptUrl)
-                ?: return@withTimeoutOrNull CatalogProbeOutcome(failureStage = CatalogProbeFailureStage.PrepareSource)
-            val probeId = SourceId("catalog-probe-${UUID.randomUUID()}")
-            try {
-                if (runtime.install(sourcePackage.copy(sourceId = probeId, declaredSourceId = sourcePackage.sourceId)) !is SourceInstallResult.Installed) {
-                    return@withTimeoutOrNull CatalogProbeOutcome(failureStage = CatalogProbeFailureStage.InstallSource)
-                }
-                when (val result = search(SearchRequest(
-                    sourceId = probeId,
-                    keyword = keyword,
-                    filters = FilterSelection.Empty,
-                )).load(PagingSource.LoadParams.Refresh(PageKey.Start, CATALOG_SEARCH_PREVIEW_SIZE, false))) {
-                    is PagingSource.LoadResult.Error -> CatalogProbeOutcome(failureStage = CatalogProbeFailureStage.Search)
-                    is PagingSource.LoadResult.Invalid -> CatalogProbeOutcome()
-                    is PagingSource.LoadResult.Page -> CatalogProbeOutcome(
-                        // Same paging adapter and first-page result set as installed-source aggregate search.
-                        comics = result.data.map { comic ->
-                            comic.copy(key = comic.key.copy(sourceId = sourcePackage.sourceId))
-                        },
-                    )
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    try {
-                        runtime.unload(probeId)
-                    } finally {
-                        sources.clearProbeState(probeId)
-                    }
-                }
-            }
-        } ?: CatalogProbeOutcome(failureStage = CatalogProbeFailureStage.Timeout)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        CatalogProbeOutcome(failureStage = CatalogProbeFailureStage.Search)
-    }
+    override suspend fun scanComicAvailability(
+        request: ComicAvailabilityRequest,
+        onRow: (ComicAvailabilityRow) -> Unit,
+        onPhase: (ComicScanPhase) -> Unit,
+    ): ComicAvailabilityReport = ComicAvailabilityScanner(
+        sources = sources,
+        core = core,
+        probeRuntime = probeRuntime,
+        pageImageSizer = pageImageSizer,
+        onProbeDisposed = onProbeDisposed,
+    ).scan(request, onRow, onPhase)
 
     private data class DetailEntry(
         val mutex: Mutex = Mutex(),
@@ -350,7 +269,5 @@ class DefaultComicCatalog(
     private companion object {
         const val DEFAULT_DETAIL_CACHE_TTL_MILLIS = 5 * 60 * 1000L
         const val DEFAULT_CAPABILITY_CACHE_TTL_MILLIS = 30 * 60 * 1000L
-        const val CATALOG_SEARCH_PREVIEW_SIZE = 8
-        const val CATALOG_PROBE_TIMEOUT_MILLIS = 120_000L
     }
 }

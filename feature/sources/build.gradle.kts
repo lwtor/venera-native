@@ -28,6 +28,9 @@ dependencies {
 
     testImplementation(libs.junit4)
     testImplementation(libs.kotlinx.coroutines.test)
+    // The fake catalog implements the data contract, whose signatures name source-api and paging.
+    testImplementation(project(":source:api"))
+    testImplementation(libs.androidx.paging.common)
 
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.ui.test.junit4)

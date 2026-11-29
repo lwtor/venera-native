@@ -30,6 +30,7 @@ sealed interface SourcesAction {
     data object UpdateAllOutdated : SourcesAction
 
     data class ComicQueryChanged(val query: String) : SourcesAction
+    data class ComicAliasesChanged(val aliases: String) : SourcesAction
     data object SearchCatalogForComic : SourcesAction
     data object EditCatalogComicSearch : SourcesAction
     data object CancelCatalogComicSearch : SourcesAction

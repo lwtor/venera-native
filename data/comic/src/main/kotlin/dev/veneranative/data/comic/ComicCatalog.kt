@@ -53,12 +53,19 @@ interface ComicCatalog {
     /** Installed and enabled sources that declare `search`. */
     suspend fun searchableSources(): List<InstalledSource>
 
-    /** Searches catalog scripts in throwaway runtime sessions without installing them. */
-    suspend fun searchCatalog(
-        query: String,
-        entries: List<SourceCatalogEntry>,
-        onSourceResult: (CatalogComicSearchRow) -> Unit = {},
-    ): CatalogComicSearchReport = CatalogComicSearchReport()
+    /**
+     * Searches catalog scripts and installed custom sources for one comic, then verifies promising
+     * hits through detail, chapters and the first page image.
+     *
+     * Rows are streamed through [onRow] and also returned in the final report. Sources are searched
+     * without being installed; an installed enabled source is used directly so its login state and
+     * cookies apply.
+     */
+    suspend fun scanComicAvailability(
+        request: ComicAvailabilityRequest,
+        onRow: (ComicAvailabilityRow) -> Unit = {},
+        onPhase: (ComicScanPhase) -> Unit = {},
+    ): ComicAvailabilityReport = ComicAvailabilityReport()
 
     /** Installed and enabled sources that declare at least one explore page. */
     suspend fun explorableSources(): List<InstalledSource>
@@ -101,18 +108,6 @@ interface ComicCatalog {
 }
 
 data class CatalogComicMatch(val source: SourceCatalogEntry, val comic: Comic)
-
-data class CatalogComicSearchRow(
-    val source: SourceCatalogEntry,
-    val comics: List<Comic> = emptyList(),
-    val isLoading: Boolean = true,
-    val failureStage: CatalogProbeFailureStage? = null,
-    val isCancelled: Boolean = false,
-)
-
-data class CatalogComicSearchReport(
-    val rows: List<CatalogComicSearchRow> = emptyList(),
-)
 
 enum class CatalogProbeFailureStage {
     RuntimeUnavailable,

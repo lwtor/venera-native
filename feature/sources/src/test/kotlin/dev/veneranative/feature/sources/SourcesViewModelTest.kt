@@ -2,6 +2,21 @@ package dev.veneranative.feature.sources
 
 import dev.veneranative.core.model.InstalledSource
 import dev.veneranative.core.model.SourceId
+import androidx.paging.PagingSource
+import dev.veneranative.core.model.ChapterKey
+import dev.veneranative.core.model.Comic
+import dev.veneranative.core.model.ComicDetail
+import dev.veneranative.core.model.ComicKey
+import dev.veneranative.core.model.ExploreItem
+import dev.veneranative.core.model.SourceCapabilities
+import dev.veneranative.core.model.SourcePage
+import dev.veneranative.data.comic.ComicAvailabilityReport
+import dev.veneranative.data.comic.ComicAvailabilityRequest
+import dev.veneranative.data.comic.ComicAvailabilityRow
+import dev.veneranative.data.comic.ComicAvailabilityState
+import dev.veneranative.data.comic.ComicCatalog
+import dev.veneranative.data.comic.ComicScanPhase
+import dev.veneranative.data.comic.PageKey
 import dev.veneranative.data.source.InstallOutcome
 import dev.veneranative.data.source.SourceInstallError
 import dev.veneranative.data.source.SourceRepository
@@ -12,6 +27,10 @@ import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
 import dev.veneranative.data.source.SourceLoginOutcome
 import dev.veneranative.data.source.SourceLoginCheckOutcome
 import dev.veneranative.data.settings.ScreenPreferenceRepository
+import dev.veneranative.source.api.ExploreRequest
+import dev.veneranative.source.api.SearchRequest
+import dev.veneranative.source.api.SourceOutcome
+import dev.veneranative.source.api.SourceRuntimeError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -562,6 +581,114 @@ class SourcesViewModelTest {
         val restored = SourcesViewModel(repository, catalog, preferences)
         advanceUntilIdle()
         assertEquals(customUrl, restored.state.value.catalogLocation)
+    }
+
+    @Test
+    fun `comic availability uses remembered aliases until the alias field is edited`() = runTest(dispatcher) {
+        val preferences = FakePreferences()
+        val entry = SourceCatalogEntry(
+            "Manga", "m1", "1", null, "https://cdn.example/m1.js", "https://catalog.example/index.json",
+        )
+        val catalogRepo = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(entry)))
+        val comicCatalog = FakeComicCatalog().apply {
+            report = ComicAvailabilityReport(
+                rows = listOf(ComicAvailabilityRow(source = entry, state = ComicAvailabilityState.Ready)),
+            )
+        }
+        preferences.put("sources.comic.aliases.海贼王", """["航海王"]""")
+        val model = SourcesViewModel(repository, catalogRepo, preferences, comicCatalog)
+        advanceUntilIdle()
+
+        model.onAction(SourcesAction.ComicQueryChanged("海贼王"))
+        advanceUntilIdle()
+        assertEquals(listOf("航海王"), model.state.value.comicAliasMemory)
+
+        model.onAction(SourcesAction.SearchCatalogForComic)
+        advanceUntilIdle()
+        assertEquals(listOf("航海王"), comicCatalog.requests.last().aliases)
+        assertEquals("航海王", model.state.value.comicAliases)
+        assertEquals("""["航海王"]""", preferences.get("sources.comic.aliases.海贼王"))
+
+        model.onAction(SourcesAction.ComicAliasesChanged("路飞传"))
+        model.onAction(SourcesAction.SearchCatalogForComic)
+        advanceUntilIdle()
+        assertEquals(listOf("路飞传"), comicCatalog.requests.last().aliases)
+        assertEquals("""["路飞传"]""", preferences.get("sources.comic.aliases.海贼王"))
+
+        model.onAction(SourcesAction.ComicAliasesChanged(""))
+        model.onAction(SourcesAction.SearchCatalogForComic)
+        advanceUntilIdle()
+        assertTrue(comicCatalog.requests.last().aliases.isEmpty())
+        assertNull(preferences.get("sources.comic.aliases.海贼王"))
+    }
+
+    @Test
+    fun `cancelling a running comic scan marks unfinished rows cancelled`() = runTest(dispatcher) {
+        val entry = SourceCatalogEntry(
+            "Manga", "m1", "1", null, "https://cdn.example/m1.js", "https://catalog.example/index.json",
+        )
+        val catalogRepo = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(entry)))
+        val gate = CompletableDeferred<Unit>()
+        val comicCatalog = FakeComicCatalog().apply {
+            this.gate = gate
+            streamRows = listOf(ComicAvailabilityRow(source = entry, state = ComicAvailabilityState.Searching))
+        }
+        val model = SourcesViewModel(repository, catalogRepo, FakePreferences(), comicCatalog)
+        advanceUntilIdle()
+        model.onAction(SourcesAction.ComicQueryChanged("海贼王"))
+        advanceUntilIdle()
+        model.onAction(SourcesAction.SearchCatalogForComic)
+        runCurrent()
+
+        assertEquals(1, comicCatalog.requests.size)
+        assertTrue(model.state.value.comicSearchLoading)
+        assertEquals(ComicScanPhase.Searching, model.state.value.comicScanPhase)
+        assertEquals(ComicAvailabilityState.Searching, model.state.value.comicSearchRows.single().state)
+
+        model.onAction(SourcesAction.CancelCatalogComicSearch)
+        advanceUntilIdle()
+
+        assertTrue(!model.state.value.comicSearchLoading)
+        assertNull(model.state.value.comicScanPhase)
+        assertEquals(ComicAvailabilityState.Cancelled, model.state.value.comicSearchRows.single().state)
+    }
+
+    private class FakeComicCatalog : ComicCatalog {
+        val requests = mutableListOf<ComicAvailabilityRequest>()
+        var report = ComicAvailabilityReport()
+        var streamRows: List<ComicAvailabilityRow> = emptyList()
+        var gate: CompletableDeferred<Unit>? = null
+
+        override suspend fun scanComicAvailability(
+            request: ComicAvailabilityRequest,
+            onRow: (ComicAvailabilityRow) -> Unit,
+            onPhase: (ComicScanPhase) -> Unit,
+        ): ComicAvailabilityReport {
+            requests += request
+            onPhase(ComicScanPhase.Searching)
+            streamRows.forEach(onRow)
+            gate?.await()
+            onPhase(ComicScanPhase.Complete)
+            return report
+        }
+
+        override suspend fun searchableSources(): List<InstalledSource> = emptyList()
+        override suspend fun explorableSources(): List<InstalledSource> = emptyList()
+        override suspend fun capabilities(sourceId: SourceId): SourceOutcome<SourceCapabilities> =
+            SourceOutcome.Failure(SourceRuntimeError.SourceNotLoaded(sourceId))
+
+        override suspend fun detail(comicKey: ComicKey): SourceOutcome<ComicDetail> =
+            SourceOutcome.Failure(SourceRuntimeError.SourceNotLoaded(comicKey.sourceId))
+
+        override suspend fun pages(chapterKey: ChapterKey): SourceOutcome<List<SourcePage>> =
+            SourceOutcome.Failure(SourceRuntimeError.SourceNotLoaded(chapterKey.comicKey.sourceId))
+
+        override suspend fun enabledSource(sourceId: SourceId): InstalledSource? = null
+        override fun explore(request: ExploreRequest): PagingSource<PageKey, ExploreItem> =
+            error("not used in these tests")
+
+        override fun search(request: SearchRequest): PagingSource<PageKey, Comic> =
+            error("not used in these tests")
     }
 
     private class FakePreferences : ScreenPreferenceRepository {
