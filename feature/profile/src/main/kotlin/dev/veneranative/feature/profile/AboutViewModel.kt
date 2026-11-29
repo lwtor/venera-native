@@ -11,6 +11,7 @@ import dev.veneranative.data.update.SelfUpdateGateway
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,9 +23,9 @@ import kotlinx.coroutines.withContext
 enum class AboutUpdatePhase {
     IDLE,
     CHECKING,
-    /** A newer release is known and waits for the user to confirm the update. */
-    CONFIRM,
     DOWNLOADING,
+    /** The APK is on disk; the inline install button hands it to the system installer. */
+    READY,
     INSTALLING,
     /** The system installer was launched; the app process may be killed once the user confirms. */
     INSTALLED,
@@ -42,6 +43,8 @@ data class AboutUiState(
     val forceDownloadAvailable: Boolean = false,
     /** The foreground download's progress as a fraction in `0f..1f`; null while unresolved. */
     val downloadProgress: Float? = null,
+    /** The APK waiting for the install action; null until the download completes. */
+    val downloadedApk: File? = null,
     val problem: AboutUpdateProblem? = null,
 ) {
     val newVersionName: String?
@@ -50,10 +53,12 @@ data class AboutUiState(
 
 sealed interface AboutAction {
     data object CheckForUpdate : AboutAction
-    data object StartUpdate : AboutAction
-    data object ForceDownload : AboutAction
+
+    /** Downloads the known APK; also retries a failed download and forces a re-download. */
+    data object StartDownload : AboutAction
+
+    data object InstallUpdate : AboutAction
     data object CancelUpdate : AboutAction
-    data object DismissInstalled : AboutAction
 }
 
 class AboutViewModel(
@@ -68,96 +73,108 @@ class AboutViewModel(
     fun onAction(action: AboutAction) {
         when (action) {
             AboutAction.CheckForUpdate -> checkForUpdate()
-            AboutAction.StartUpdate -> startUpdate()
-            AboutAction.ForceDownload -> startUpdate()
+            AboutAction.StartDownload -> startDownload()
+            AboutAction.InstallUpdate -> installUpdate()
             AboutAction.CancelUpdate -> cancel()
-            AboutAction.DismissInstalled -> mutableState.value = AboutUiState()
         }
     }
 
     private fun checkForUpdate() {
         if (job?.isActive == true) return
+        // Published before the coroutine so the card shows the spinner in the tap frame.
+        mutableState.value = AboutUiState(phase = AboutUpdatePhase.CHECKING)
         job = viewModelScope.launch {
-            mutableState.update {
-                it.copy(
-                    phase = AboutUpdatePhase.CHECKING,
-                    problem = null,
-                    upToDate = false,
-                    forceDownloadAvailable = false,
-                    release = null,
-                    apk = null,
-                )
-            }
-            try {
-                val check = withContext(workerDispatcher) { gateway.checkForUpdate(installedVersionCode) }
-                when (check) {
-                    is SelfUpdateCheck.Available -> mutableState.update {
-                        it.copy(
-                            phase = AboutUpdatePhase.CONFIRM,
-                            release = check.release,
-                            apk = check.apk,
-                            newVersionCode = check.versionCode,
-                            downloadProgress = null,
-                        )
-                    }
-                    is SelfUpdateCheck.UpToDate -> mutableState.update {
-                        it.copy(
-                            phase = AboutUpdatePhase.IDLE,
-                            upToDate = true,
-                            release = check.release,
-                            apk = check.apk,
-                            forceDownloadAvailable = true,
-                        )
-                    }
-                    SelfUpdateCheck.NoInstallableApk ->
-                        mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = AboutUpdateProblem.NO_INSTALLABLE_APK) }
-                }
+            val check = try {
+                withContext(workerDispatcher) { gateway.checkForUpdate(installedVersionCode) }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = problemOf(failure)) }
+                return@launch
+            }
+            when (check) {
+                is SelfUpdateCheck.Available -> {
+                    mutableState.update {
+                        it.copy(
+                            release = check.release,
+                            apk = check.apk,
+                            newVersionCode = check.versionCode,
+                        )
+                    }
+                    // One tap: a found update downloads straight into the inline progress bar.
+                    downloadToReady(check.apk, check.versionCode)
+                }
+                is SelfUpdateCheck.UpToDate -> mutableState.update {
+                    it.copy(
+                        phase = AboutUpdatePhase.IDLE,
+                        upToDate = true,
+                        release = check.release,
+                        apk = check.apk,
+                        forceDownloadAvailable = true,
+                    )
+                }
+                SelfUpdateCheck.NoInstallableApk ->
+                    mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = AboutUpdateProblem.NO_INSTALLABLE_APK) }
             }
         }
     }
 
-    private fun startUpdate() {
+    private fun startDownload() {
         if (job?.isActive == true) return
         val apk = state.value.apk ?: return
-        val newVersionCode = state.value.newVersionCode
-        job = viewModelScope.launch {
-            // Reuse a prefetched APK when one is already on disk, skipping the foreground download.
-            // The lookup touches the file system (APK header check), so run it off the main thread.
-            val cached = withContext(workerDispatcher) { gateway.cachedApk(newVersionCode) }
-            val file: File = if (cached != null) {
-                cached
-            } else {
-                mutableState.update { it.copy(phase = AboutUpdatePhase.DOWNLOADING, downloadProgress = null, problem = null) }
-                // The worker reports progress as a fraction; mirror it into the UI while it runs.
-                val progressJob = launch {
-                    gateway.observeDownloadProgress().collect { fraction ->
-                        mutableState.update { current -> current.copy(downloadProgress = fraction) }
-                    }
-                }
-                val downloaded = try {
-                    gateway.downloadInForeground(apk)
-                } catch (failure: Exception) {
-                    if (failure is CancellationException) throw failure
-                    progressJob.cancel()
-                    mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = AboutUpdateProblem.DOWNLOAD) }
-                    return@launch
-                }
-                progressJob.cancel()
-                downloaded
+        val versionCode = state.value.newVersionCode
+        job = viewModelScope.launch { downloadToReady(apk, versionCode) }
+    }
+
+    /** Runs inside the active job: resolves a cached APK first, then the foreground worker. */
+    private suspend fun CoroutineScope.downloadToReady(apk: GitHubReleaseAsset, versionCode: Long) {
+        // The lookup touches the file system (APK header check), so run it off the main thread.
+        val cached = withContext(workerDispatcher) { gateway.cachedApk(versionCode) }
+        if (cached != null) {
+            mutableState.update {
+                it.copy(phase = AboutUpdatePhase.READY, downloadedApk = cached, downloadProgress = null, problem = null)
             }
-            mutableState.update { it.copy(phase = AboutUpdatePhase.INSTALLING) }
+            return
+        }
+        mutableState.update {
+            it.copy(phase = AboutUpdatePhase.DOWNLOADING, downloadProgress = null, problem = null)
+        }
+        // The worker reports progress as a fraction; mirror it into the UI while it runs.
+        val progressJob = launch {
+            gateway.observeDownloadProgress().collect { fraction ->
+                mutableState.update { current -> current.copy(downloadProgress = fraction) }
+            }
+        }
+        val file = try {
+            gateway.downloadInForeground(apk)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            progressJob.cancel()
+            mutableState.update {
+                it.copy(phase = AboutUpdatePhase.IDLE, downloadProgress = null, problem = AboutUpdateProblem.DOWNLOAD)
+            }
+            return
+        }
+        progressJob.cancel()
+        mutableState.update {
+            it.copy(phase = AboutUpdatePhase.READY, downloadedApk = file, downloadProgress = null, problem = null)
+        }
+    }
+
+    private fun installUpdate() {
+        if (job?.isActive == true) return
+        val file = state.value.downloadedApk ?: return
+        mutableState.update { it.copy(phase = AboutUpdatePhase.INSTALLING, problem = null) }
+        job = viewModelScope.launch {
             try {
                 when (gateway.install(file)) {
                     ApkInstallResult.Launched -> mutableState.update { it.copy(phase = AboutUpdatePhase.INSTALLED) }
-                    is ApkInstallResult.Failure ->
-                        mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = AboutUpdateProblem.INSTALL) }
+                    is ApkInstallResult.Failure -> mutableState.update {
+                        it.copy(phase = AboutUpdatePhase.READY, problem = AboutUpdateProblem.INSTALL)
+                    }
                 }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
-                mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = AboutUpdateProblem.INSTALL) }
+                mutableState.update { it.copy(phase = AboutUpdatePhase.READY, problem = AboutUpdateProblem.INSTALL) }
             }
         }
     }

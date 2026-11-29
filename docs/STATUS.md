@@ -2,6 +2,23 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-35 About 页更新流程改为卡片内联状态（DONE）
+
+- 用户需求：更新流程原来点完弹窗、发现更新再弹窗、下载与安装再各弹一个窗，太繁琐；要求检测按钮、检查 loading、
+  下载进度条、安装按钮全部显示在关于页现有更新卡片内，不重复弹窗。
+- 实现：
+  - 删除 `UpdateDialogs` 与全部更新 `AlertDialog`；关于页只保留一个「应用更新」卡片，按状态切换内容：
+    IDLE 显示「检测更新」按钮；CHECKING 显示不确定进度条；发现新版本后**自动开始下载**，显示确定进度条、百分比与
+    取消；READY 显示「安装」按钮；INSTALLING 显示进度；INSTALLED 显示「重新安装」。
+  - 状态机 `AboutUpdatePhase` 移除 CONFIRM，新增 READY（APK 已下载、等待安装）；动作收敛为
+    `CheckForUpdate` / `StartDownload` / `InstallUpdate` / `CancelUpdate`。
+  - 下载与安装拆分：检查命中后自动下载，预取缓存命中则直接 READY；安装失败回到 READY，保留文件与错误提示可重试；
+    下载失败回到 IDLE，保留 release/apk，「重试下载」走 `StartDownload`；「强制重新下载」卡片复用同一动作。
+  - CHECKING / INSTALLING 在点击帧同步发布，按钮点击即时反馈。
+- 验证：`:feature:profile:testDebugUnitTest` 17 项全过（`AboutViewModelTest` 重写为 13 项，覆盖帧内 CHECKING、
+  自动下载至 READY、安装门控、缓存直通、下载失败重试、安装失败重试、下载中取消、强制重下）；`:app:assembleDebug`
+  BUILD SUCCESSFUL。无连接设备，真机页面表现待用户验收。
+
 ## U-34 重做源列表拖拽模型：拖拽期不改顺序，松手一次提交（DONE）
 
 - 用户需求：拖拽排序时第一项会引起整页异常跳动，滑动期间页面也乱跳。
