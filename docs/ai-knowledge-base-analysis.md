@@ -5,6 +5,7 @@
 - 分析对象：`venera-native`（Android Native / Kotlin / Compose / 34 个 Gradle 模块）
 - 报告性质：选型分析，不含代码改动
 - 配套评测：[`docs/eval/`](eval/README.md) —— 把"是否有效"变成可复算的数字，含 20 道固定题目与记分卡
+- 实施说明：[`docs/ai-knowledge-base-implementation.md`](ai-knowledge-base-implementation.md) —— 每个改动点改哪里/改成什么/怎么验，照着做照着验
 
 ---
 
