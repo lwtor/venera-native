@@ -2,6 +2,26 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-34 重做源列表拖拽模型：拖拽期不改顺序，松手一次提交（DONE）
+
+- 用户需求：拖拽排序时第一项会引起整页异常跳动，滑动期间页面也乱跳。
+- 根因（U-30～U-33 均未触及）：拖拽期间改变数据顺序本身。LazyList 以 `lastKnownFirstItemKey` 锚定视口，
+  每次 measure 都调用 `updateScrollPositionIfTheFirstItemWasMoved`：首个可见项的 key 一旦换到别的 index，
+  整张列表就滚动去追它。拖第一张时首可见项正是被拖的卡，页面跳动最明显。此前的两帧 `swapPending` 解锁、
+  基于旧 `layoutInfo` 的落点判定，都是在给「拖拽期改顺序」打补丁，仍会产生抖动。
+- 修法：拖拽期间数据顺序完全不变，全部改为绘制位移；松手才提交一次重排，并先用
+  `listState.requestScrollToItem(firstVisibleItemIndex, firstVisibleItemScrollOffset)` 清掉 key 锚点、按 index
+  固定视口，卡片已在落点位置画好，提交后不再整页滚动。
+  - 跟手：视觉中心 = 起拖槽位中心 + 手指累计位移（`dragDeltaY += amount.y`），与布局无关；
+    `draggedTranslation` 在绘制期抵消滚动/槽位变化。
+  - 其余卡片：`dragShift` 把起拖槽与目标槽之间的卡片向空位平移一个槽位高度（卡高 + `SourceCardSpacing`）。
+  - 落点：`targetIndexAt` 用可见 item 的视口区间判定手指下方槽位，缝隙取最近中心，越界停在边缘槽。
+  - 提交：`sourceIdsAfterDrag` 由目标 index 一次算出新顺序；原位、未知 id、无目标返回 null 不提交。
+  - 边缘滚动逐帧 `dispatchRawDelta` 后立即重算落点；`swapPending`、`displaySources` 临时顺序、异步补偿全部删除。
+  - `SourceReorderTest` 重写为 16 项，覆盖四个纯函数与「滚动不改变卡片视觉中心」不变量。
+- 验证：`:feature:sources:testDebugUnitTest` 16 项全过；`:app:assembleDebug` 与
+  `:feature:sources:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL；无连接设备，真机拖拽手感待用户验收。
+
 ## U-33 修正源列表拖拽坐标污染导致的乱跳与卡顿（DONE）
 
 - 用户需求：v2.9.3 后首卡换位仍乱跳，且拖动其他项变卡。
