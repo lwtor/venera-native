@@ -2,6 +2,30 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-37 修正源列表边缘滚动时拖拽中断并回弹（DONE）
+
+- 用户反馈：拖拽卡片到列表底部触发自动滚动时，拖拽会突然退出，被拖卡片立即回到原来的位置。
+- 根因：U-34 的模型在拖拽期间不改数据顺序，被拖卡片仍占原槽位；长按手势挂在卡片项上。边缘滚动把该槽位移出
+  视口后，LazyColumn 会销毁该项，挂在项上的 `pointerInput` 随节点一起取消，触发 `onDragCancel` → `resetDrag`，
+  卡片回弹、拖拽结束。
+- 修法：
+  - 长按拖拽手势移到列表容器（LazyColumn 外层 Box），按下坐标经 `slotAt` 对可见来源槽位做命中测试后确定
+    抓取的来源。容器节点不随任何卡片滚动出视口而销毁，边缘滚动不会中断手势。
+  - 拖拽期间被拖项只保留槽位占位（alpha 0），由容器内的浮层按 `grabCentre + dragDeltaY` 绘制卡片；浮层位置
+    只依赖手指起抓中心与累计位移，不依赖槽位布局，槽位滚动或被销毁都不影响它。
+  - 拖拽期间 `userScrollEnabled = false`，避免同一根手指同时触发列表滚动与拖拽；边缘滚动仍用
+    `listState.dispatchRawDelta`，不受该开关影响。
+  - 纯函数 `draggedTranslation` 由 `slotAt`（命中测试）与 `draggedTop`（浮层顶边）取代；`SourceReorderTest`
+    改为覆盖命中测试与浮层定位不变量，原有落点/位移/排序测试保留。
+- 验证：
+  - `sh gradlew :feature:sources:compileDebugKotlin --console=plain` — BUILD SUCCESSFUL。
+  - `sh gradlew :feature:sources:testDebugUnitTest --tests 'dev.veneranative.feature.sources.SourceReorderTest' --console=plain`
+    — BUILD SUCCESSFUL。
+  - `sh gradlew :app:assembleDebug --console=plain` — BUILD SUCCESSFUL。
+  - `git diff --check` — PASS。
+- 说明：构建过程中曾出现一次瞬时 `No space left on device`（磁盘可用空间降为 0），空间恢复后重试通过；与代码无关。
+- 真机拖拽手感、边缘滚动与长按/点击/开关的互不干扰待用户验收。
+
 ## U-36 来源页“按漫画查找来源”改为跨来源可用性扫描（DONE）
 
 - 用户需求：把来源页的按漫画查找从简单试搜升级为跨来源“可用性”判定——“可用”必须同时满足
@@ -464,7 +488,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.11.0（versionCode 2011000），对应 U-36；2.10.0 是上一个正式发布版本。
+- 应用版本：2.11.1（versionCode 2011001），对应 U-37；2.11.0 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

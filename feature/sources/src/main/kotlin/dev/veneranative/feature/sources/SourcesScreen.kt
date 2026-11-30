@@ -62,6 +62,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -69,6 +70,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -92,6 +94,9 @@ private const val MAX_EDGE_SCROLL = 14f
 
 /** Gap between cards; also the space the dragged card adds to its own height when making room. */
 private val SourceCardSpacing = 10.dp
+
+/** Horizontal inset of the installed-source list; the drag overlay must match it. */
+private val SourceListHorizontalPadding = 16.dp
 
 /**
  * Installed sources and the catalog behind two tabs.
@@ -315,10 +320,11 @@ private fun InstalledContent(
             val density = LocalDensity.current
             val spacingPx = with(density) { SourceCardSpacing.toPx() }
             var draggingId by remember { mutableStateOf<String?>(null) }
-            // The dragged card's visual centre is the grabbed slot's centre plus the finger's
-            // cumulative travel. Neither input comes from a layout offset, so a scroll can never
-            // move the card out from under the finger.
+            // Finger-derived drag state. The dragged card is drawn by an overlay placed from
+            // grabCentre + dragDeltaY, so no input depends on a layout offset: auto-scrolling can
+            // move or dispose the card's slot without moving the card or ending the gesture.
             var grabCentre by remember { mutableFloatStateOf(0f) }
+            var slotHeight by remember { mutableFloatStateOf(0f) }
             var dragDeltaY by remember { mutableFloatStateOf(0f) }
             // Height of the dragged card plus the gap it leaves behind. Settled cards between the
             // original slot and the target slot move by exactly this much.
@@ -329,17 +335,21 @@ private fun InstalledContent(
             var autoScroll by remember { mutableFloatStateOf(0f) }
             val latestSourceIds = rememberUpdatedState(state.sources.map { it.sourceId })
             val draggedIndex = state.sources.indexOfFirst { it.sourceId.value == draggingId }
+            val draggedSource = state.sources.firstOrNull { it.sourceId.value == draggingId }
 
-            fun updateTargetIndex() {
-                if (draggingId == null) return
+            fun visibleSourceSlots(): List<DragSlot> {
                 val ids = latestSourceIds.value
-                val slots = listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                return listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
                     val key = info.key as? String ?: return@mapNotNull null
                     val index = ids.indexOfFirst { it.value == key }
                     if (index < 0) return@mapNotNull null // the update banner is not a source
                     DragSlot(index, info.offset.toFloat(), (info.offset + info.size).toFloat())
                 }
-                val target = targetIndexAt(grabCentre + dragDeltaY, slots) ?: return
+            }
+
+            fun updateTargetIndex() {
+                if (draggingId == null) return
+                val target = targetIndexAt(grabCentre + dragDeltaY, visibleSourceSlots()) ?: return
                 if (target != targetIndex) {
                     targetIndex = target
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -386,86 +396,86 @@ private fun InstalledContent(
                 }
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(SourceCardSpacing),
-            ) {
-                if (state.catalogUpdateCount >= 2) {
-                    item(key = "update-all-banner") {
-                        UpdateAllBanner(
-                            count = state.catalogUpdateCount,
-                            busy = state.installing,
-                            onUpdateAll = { onAction(SourcesAction.UpdateAllOutdated) },
-                        )
-                    }
-                }
-                itemsIndexed(state.sources, key = { _, source -> source.sourceId.value }) { index, source ->
-                    val dragging = draggingId == source.sourceId.value
-                    // Gesture and visual transform live on separate nodes on purpose. A
-                    // graphicsLayer translation participates in pointer coordinate conversion, so
-                    // a pointerInput placed after it reads positions shifted by the card's own
-                    // displacement. This outer node never moves, so dragAmount stays clean.
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .zIndex(if (dragging) 1f else 0f)
-                            .pointerInput(source.sourceId.value) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        val id = source.sourceId.value
-                                        val info = listState.layoutInfo.visibleItemsInfo
-                                            .firstOrNull { it.key == id }
-                                        grabCentre = info?.let { it.offset + it.size / 2f } ?: 0f
-                                        slotExtent = (info?.size ?: 0) + spacingPx
-                                        dragDeltaY = 0f
-                                        targetIndex = latestSourceIds.value.indexOf(source.sourceId)
-                                        autoScroll = 0f
-                                        draggingId = id
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    },
-                                    onDragEnd = { applyDrop() },
-                                    onDragCancel = { resetDrag() },
-                                ) { change, amount ->
-                                    change.consume()
-                                    // dragAmount is the finger's real travel, independent of any
-                                    // layout change. Accumulating it keeps the visual centre stable
-                                    // while the list scrolls underneath.
-                                    dragDeltaY += amount.y
-                                    val visualCentre = grabCentre + dragDeltaY
-                                    val viewport = listState.layoutInfo.viewportSize.height.toFloat()
-                                    val edge = with(density) { 72.dp.toPx() }
-                                    autoScroll = when {
-                                        visualCentre < edge ->
-                                            -((edge - visualCentre) / edge).coerceAtMost(1f) * MAX_EDGE_SCROLL
-                                        visualCentre > viewport - edge ->
-                                            ((visualCentre - (viewport - edge)) / edge).coerceAtMost(1f) * MAX_EDGE_SCROLL
-                                        else -> 0f
-                                    }
-                                    updateTargetIndex()
+            // The gesture lives on the container, not on a card: edge scrolling can push the
+            // grabbed card's slot out of composition, and a pointer input owned by that slot would
+            // be cancelled with it — the drag would end and the card would snap back.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .pointerInput(spacingPx) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { position ->
+                                val slot = slotAt(position.y, visibleSourceSlots())
+                                if (slot != null) {
+                                    grabCentre = (slot.top + slot.bottom) / 2f
+                                    slotHeight = slot.bottom - slot.top
+                                    slotExtent = slotHeight + spacingPx
+                                    dragDeltaY = 0f
+                                    targetIndex = slot.index
+                                    autoScroll = 0f
+                                    draggingId = latestSourceIds.value[slot.index].value
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
                             },
-                    ) {
+                            onDragEnd = { applyDrop() },
+                            onDragCancel = { resetDrag() },
+                        ) { change, amount ->
+                            // Long presses on the update banner or empty space are not drags.
+                            if (draggingId != null) {
+                                change.consume()
+                                dragDeltaY += amount.y
+                                val visualCentre = grabCentre + dragDeltaY
+                                val viewport = listState.layoutInfo.viewportSize.height.toFloat()
+                                val edge = with(density) { 72.dp.toPx() }
+                                autoScroll = when {
+                                    visualCentre < edge ->
+                                        -((edge - visualCentre) / edge).coerceAtMost(1f) * MAX_EDGE_SCROLL
+                                    visualCentre > viewport - edge ->
+                                        ((visualCentre - (viewport - edge)) / edge).coerceAtMost(1f) * MAX_EDGE_SCROLL
+                                    else -> 0f
+                                }
+                                updateTargetIndex()
+                            }
+                        }
+                    },
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = SourceListHorizontalPadding,
+                        end = SourceListHorizontalPadding,
+                        top = 10.dp,
+                        bottom = 28.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(SourceCardSpacing),
+                    // The drag detector owns the pointer; letting the list scroll as well would
+                    // start two gestures from one finger.
+                    userScrollEnabled = draggingId == null,
+                ) {
+                    if (state.catalogUpdateCount >= 2) {
+                        item(key = "update-all-banner") {
+                            UpdateAllBanner(
+                                count = state.catalogUpdateCount,
+                                busy = state.installing,
+                                onUpdateAll = { onAction(SourcesAction.UpdateAllOutdated) },
+                            )
+                        }
+                    }
+                    itemsIndexed(state.sources, key = { _, source -> source.sourceId.value }) { index, source ->
+                        val dragging = draggingId == source.sourceId.value
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .graphicsLayer {
-                                    translationY = if (dragging) {
-                                        // Read the live slot centre during draw: auto-scrolling
-                                        // moves the slot and the translation together, keeping the
-                                        // card pinned to the finger.
-                                        val centre = listState.layoutInfo.visibleItemsInfo
-                                            .firstOrNull { it.key == source.sourceId.value }
-                                            ?.let { it.offset + it.size / 2f }
-                                        if (centre != null) {
-                                            draggedTranslation(grabCentre, dragDeltaY, centre)
-                                        } else 0f
-                                    } else {
-                                        // The data order never changes mid-drag: settled cards
-                                        // slide one slot towards the gap being left behind.
-                                        dragShift(index, draggedIndex, targetIndex, slotExtent)
-                                    }
+                                    // The overlay draws the dragged card; this slot only reserves
+                                    // its space so the gap shows where the drop will insert it.
+                                    alpha = if (dragging) 0f else 1f
+                                    // The data order never changes mid-drag: settled cards slide
+                                    // one slot towards the gap being left behind.
+                                    translationY = if (dragging) 0f
+                                    else dragShift(index, draggedIndex, targetIndex, slotExtent)
                                 },
                         ) {
                             SourceCard(
@@ -478,6 +488,30 @@ private fun InstalledContent(
                                 onEnabledChange = { enabled -> onAction(SourcesAction.SetEnabled(source.sourceId, enabled)) },
                             )
                         }
+                    }
+                }
+                if (draggedSource != null) {
+                    // One floating card follows the finger. It sits inside the list's clip and
+                    // carries no semantics so the hidden slot is not announced twice.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .zIndex(1f)
+                            .clearAndSetSemantics { }
+                            .graphicsLayer {
+                                translationY = draggedTop(grabCentre + dragDeltaY, slotHeight)
+                            }
+                            .padding(horizontal = SourceListHorizontalPadding),
+                    ) {
+                        SourceCard(
+                            source = draggedSource,
+                            update = state.catalogUpdateFor(draggedSource),
+                            state = state,
+                            busy = draggedSource.sourceId in state.busySourceIds,
+                            dragging = true,
+                            onOpenSettings = { onOpenSettings(draggedSource.sourceId) },
+                            onEnabledChange = { enabled -> onAction(SourcesAction.SetEnabled(draggedSource.sourceId, enabled)) },
+                        )
                     }
                 }
             }
@@ -857,18 +891,22 @@ internal const val SOURCE_CARD_TAG = "source-card"
 internal const val SOURCE_SETTINGS_TAG = "source-settings"
 
 /**
- * Translation for the card being dragged, derived rather than accumulated.
+ * The source slot containing [y], or null when the press lands in a gap.
  *
- * The card's visual centre is pinned to [initialCentre] (the grabbed slot's centre) plus
- * [dragDelta] (the finger's cumulative travel). [layoutCentre] is the card's current slot centre in
- * the viewport; the translation is the difference. Auto-scrolling moves the slot and the
- * translation together in the same frame, so the card stays under the finger.
- *
- * None of the finger inputs derive from the card's own layout offset: deriving the position from
- * that offset made the first card jump a whole slot and the rest jitter while the finger moved.
+ * Hit-testing replaces per-card pointer inputs: the gesture must belong to the list container so
+ * that auto-scrolling can dispose the grabbed card's slot without cancelling the drag.
  */
-internal fun draggedTranslation(initialCentre: Float, dragDelta: Float, layoutCentre: Float): Float =
-    (initialCentre + dragDelta) - layoutCentre
+internal fun slotAt(y: Float, slots: List<DragSlot>): DragSlot? =
+    slots.firstOrNull { y >= it.top && y < it.bottom }
+
+/**
+ * Top edge of the floating dragged card, derived from its finger-pinned centre.
+ *
+ * No layout offset participates: auto-scrolling moves the list under the overlay without moving the
+ * card, which is what keeps the card under the finger at the viewport edge.
+ */
+internal fun draggedTop(visualCentre: Float, slotHeight: Float): Float =
+    visualCentre - slotHeight / 2f
 
 /**
  * A visible source slot in viewport coordinates, mapped back to its position in the data list.

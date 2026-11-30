@@ -121,28 +121,37 @@ class SourceReorderTest {
         assertNull(targetIndexAt(50f, emptyList()))
     }
 
-    private fun assertVisualCentre(initialCentre: Float, dragDelta: Float, layoutCentre: Float) {
-        val visual = layoutCentre + draggedTranslation(initialCentre, dragDelta, layoutCentre)
-        assertEquals(initialCentre + dragDelta, visual, 0.0001f)
+    @Test
+    fun `a long press inside a slot grabs that source`() {
+        val visible = listOf(
+            DragSlot(index = 4, top = 0f, bottom = 100f),
+            DragSlot(index = 5, top = 110f, bottom = 210f),
+        )
+        assertEquals(4, slotAt(0f, visible)?.index)
+        assertEquals(4, slotAt(99.9f, visible)?.index)
+        assertEquals(5, slotAt(110f, visible)?.index)
     }
 
     @Test
-    fun `translation follows the finger's cumulative travel`() {
-        // Same layout slot, finger travels 120px: the whole travel becomes translation.
-        assertEquals(120f, draggedTranslation(40f, 120f, 40f), 0.0001f)
-        assertVisualCentre(40f, 120f, 40f)
+    fun `a long press in a gap grabs nothing`() {
+        val visible = listOf(
+            DragSlot(index = 1, top = 0f, bottom = 100f),
+            DragSlot(index = 2, top = 110f, bottom = 210f),
+        )
+        assertNull(slotAt(105f, visible))
+        assertNull(slotAt(-1f, visible))
+        assertNull(slotAt(900f, visible))
     }
 
     @Test
-    fun `an edge scroll that moves the layout centre does not shift the card under the finger`() {
-        val initialCentre = 40f
-        val dragDelta = 120f
-        // The list scrolls, so the dragged card's slot centre moves from 40 to 130.
-        val before = draggedTranslation(initialCentre, dragDelta, 40f)
-        val after = draggedTranslation(initialCentre, dragDelta, 130f)
-        assertVisualCentre(initialCentre, dragDelta, 40f)
-        assertVisualCentre(initialCentre, dragDelta, 130f)
-        // The translation absorbs exactly the slot shift, so the card never jumps.
-        assertEquals(before - 90f, after, 0.0001f)
+    fun `the floating card is centred on the finger and ignores slot movement`() {
+        val grabbedCentre = 40f
+        val fingerTravel = 120f
+        val cardHeight = 96f
+        // The overlay top depends only on the grabbed centre and the finger's travel; scrolling
+        // may move or dispose the original slot without affecting it.
+        assertEquals(112f, draggedTop(grabbedCentre + fingerTravel, cardHeight), 0.0001f)
+        // A taller card still centres its middle on the same finger position.
+        assertEquals(100f, draggedTop(grabbedCentre + fingerTravel, slotHeight = 120f), 0.0001f)
     }
 }
