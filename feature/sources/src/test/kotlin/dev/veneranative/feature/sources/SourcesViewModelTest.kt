@@ -110,6 +110,50 @@ class SourcesViewModelTest {
     }
 
     @Test
+    fun `a broken login remembered on disk is shown on the source list`() = runTest(dispatcher) {
+        repository.sources = listOf(source("a"))
+        val preferences = FakePreferences()
+        preferences.put("sources.login.health", """{"a":"invalid"}""")
+
+        val viewModel = SourcesViewModel(repository = repository, screenPreferences = preferences)
+        advanceUntilIdle()
+
+        assertEquals(
+            SourceLoginCheckOutcome.Invalid,
+            viewModel.state.value.loginCheckOutcomes[SourceId("a")],
+        )
+    }
+
+    @Test
+    fun `a broken login check is remembered until a later check says it is valid`() = runTest(dispatcher) {
+        val installed = source("a")
+        repository.sources = listOf(installed)
+        repository.configurationResult = dev.veneranative.core.model.InstalledSourceConfiguration(
+            source = installed,
+            settings = emptyList(),
+            settingValues = emptyMap(),
+            supportsPasswordLogin = true,
+            supportsLogout = false,
+            supportsLoginValidation = true,
+            registerWebsite = null,
+            loggedIn = true,
+        )
+        repository.loginCheckOutcome = SourceLoginCheckOutcome.Invalid
+        val preferences = FakePreferences()
+        val viewModel = SourcesViewModel(repository = repository, screenPreferences = preferences)
+        advanceUntilIdle()
+
+        viewModel.onAction(SourcesAction.OpenConfiguration(installed.sourceId))
+        advanceUntilIdle()
+        assertTrue(preferences.get("sources.login.health").orEmpty().contains("\"a\":\"invalid\""))
+
+        repository.loginCheckOutcome = SourceLoginCheckOutcome.Valid
+        viewModel.onAction(SourcesAction.CheckLogin(installed.sourceId))
+        advanceUntilIdle()
+        assertNull(preferences.get("sources.login.health"))
+    }
+
+    @Test
     fun `a setting change shows at once and is written after the quiet period`() = runTest(dispatcher) {
         val installed = source("a")
         repository.sources = listOf(installed)
@@ -401,6 +445,49 @@ class SourcesViewModelTest {
     }
 
     @Test
+    fun `installing one catalog entry only marks that row busy`() = runTest(dispatcher) {
+        val catalog = defaultVeneraSourceCatalogUrl()
+        val entry = SourceCatalogEntry("A", "a", "1.0.0", null, "https://cdn.example/a.js", catalog)
+        val catalogRepo = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(entry)))
+        val viewModel = SourcesViewModel(repository, catalogRepo)
+        advanceUntilIdle()
+        repository.outcome = InstallOutcome.Success(source("a", name = "A"))
+        val gate = CompletableDeferred<Unit>()
+        repository.installGate = gate
+
+        viewModel.onAction(SourcesAction.InstallCatalogEntry(entry))
+        runCurrent()
+
+        assertTrue(entry.scriptUrl in viewModel.state.value.installingCatalogUrls)
+        // The global install flag is for the single manual/link path; a catalog row must not lock it.
+        assertTrue(!viewModel.state.value.installing)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(entry.scriptUrl !in viewModel.state.value.installingCatalogUrls)
+        assertTrue(viewModel.state.value.catalogInstallErrors.isEmpty())
+    }
+
+    @Test
+    fun `a failed catalog install keeps the failure on its own row`() = runTest(dispatcher) {
+        val catalog = defaultVeneraSourceCatalogUrl()
+        val entry = SourceCatalogEntry("A", "a", "1.0.0", null, "https://cdn.example/a.js", catalog)
+        val catalogRepo = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(entry)))
+        val viewModel = SourcesViewModel(repository, catalogRepo)
+        advanceUntilIdle()
+        repository.outcome = InstallOutcome.Failure(SourceInstallError.LocationUnreadable)
+
+        viewModel.onAction(SourcesAction.InstallCatalogEntry(entry))
+        advanceUntilIdle()
+
+        assertTrue(viewModel.state.value.catalogInstallErrors.containsKey(entry.scriptUrl))
+        assertTrue(entry.scriptUrl !in viewModel.state.value.installingCatalogUrls)
+
+        viewModel.onAction(SourcesAction.DismissCatalogInstallError(entry.scriptUrl))
+        assertTrue(viewModel.state.value.catalogInstallErrors.isEmpty())
+    }
+
+    @Test
     fun `update all installs every outdated source from the catalog`() = runTest(dispatcher) {
         val catalog = defaultVeneraSourceCatalogUrl()
         val a = source("a", name = "A", version = "1.0.0").copy(catalogLocation = catalog)
@@ -584,6 +671,23 @@ class SourcesViewModelTest {
     }
 
     @Test
+    fun `returning home reloads a catalog switched on another route`() = runTest(dispatcher) {
+        val preferences = FakePreferences()
+        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
+        val home = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+        val switchedUrl = "https://example.com/switched/index.json"
+        preferences.put("sources.catalog.location", switchedUrl)
+
+        home.onAction(SourcesAction.SyncCatalog)
+        advanceUntilIdle()
+
+        assertEquals(switchedUrl, home.state.value.catalogLocation)
+        assertEquals(switchedUrl, catalog.locations.last())
+        assertEquals(CatalogStatus.Ready, home.state.value.catalogStatus)
+    }
+
+    @Test
     fun `comic availability uses remembered aliases until the alias field is edited`() = runTest(dispatcher) {
         val preferences = FakePreferences()
         val entry = SourceCatalogEntry(
@@ -751,6 +855,7 @@ class SourcesViewModelTest {
         var reorderResult = true
         val reorderRequests = mutableListOf<List<SourceId>>()
         var outcome: InstallOutcome = InstallOutcome.Failure(SourceInstallError.LocationUnreadable)
+        var installGate: CompletableDeferred<Unit>? = null
         var listFailure: Throwable? = null
         var loginOutcome: SourceLoginOutcome = SourceLoginOutcome.Unsupported
         var loginCheckOutcome: SourceLoginCheckOutcome = SourceLoginCheckOutcome.Unsupported
@@ -783,6 +888,7 @@ class SourcesViewModelTest {
         }
 
         override suspend fun install(location: String): InstallOutcome {
+            installGate?.await()
             installLocations += location
             (outcome as? InstallOutcome.Success)?.let { installed ->
                 sources = sources.filterNot { it.sourceId == installed.installed.sourceId } + installed.installed

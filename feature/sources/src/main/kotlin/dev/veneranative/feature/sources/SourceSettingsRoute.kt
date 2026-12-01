@@ -16,10 +16,10 @@ import dev.veneranative.data.comic.ComicCatalog
 /**
  * Owns the second level of source management: parameters and maintenance of one source.
  *
- * The ViewModel is the same scoped instance the source list uses, so the configuration loaded on
- * entry is already there and parameter edits survive a trip back to the list. Leaving the page
- * closes the configuration: a pending debounced write is flushed and nothing stays loaded for a
- * source the user is no longer looking at.
+ * The ViewModel is scoped to this source id rather than shared with the source list: leaving the
+ * page must not drop a pending edit on the list's state, and opening another source must not show
+ * the previous source's configuration while the new one loads. Leaving flushes a pending debounced
+ * write and releases the loaded configuration.
  */
 @Composable
 fun SourceSettingsRoute(
@@ -31,10 +31,16 @@ fun SourceSettingsRoute(
     screenPreferences: ScreenPreferenceRepository? = null,
     comicCatalog: ComicCatalog? = null,
 ) {
-    val viewModel: SourcesViewModel = viewModel {
+    val viewModel: SourcesViewModel = viewModel(key = "source-settings-${sourceId?.value ?: "none"}") {
         SourcesViewModel(repository, catalogRepository, screenPreferences, comicCatalog)
     }
     LaunchedEffect(screenPreferences) { screenPreferences?.let(viewModel::attachScreenPreferences) }
+    // The home list can toggle or remove a source while this page's ViewModel is still alive.
+    // Re-read before showing it again, and follow a catalog switch made on the discovery route.
+    LaunchedEffect(Unit) {
+        viewModel.onAction(SourcesAction.RefreshInstalled)
+        viewModel.onAction(SourcesAction.SyncCatalog)
+    }
     val state by viewModel.state.collectAsStateWithLifecycle()
 
     DisposableEffect(sourceId) {

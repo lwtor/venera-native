@@ -5,8 +5,11 @@ import androidx.lifecycle.viewModelScope
 import dev.veneranative.core.model.SourceId
 import dev.veneranative.data.source.InstallOutcome
 import dev.veneranative.data.source.SourceInstallError
+import dev.veneranative.data.source.SourceLoginCheckOutcome
 import dev.veneranative.data.source.SourceRepository
 import dev.veneranative.data.source.SourceCatalogRepository
+import dev.veneranative.data.source.SourceCatalogFailure
+import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.data.source.SourceCatalogResult
 import dev.veneranative.data.settings.ScreenPreferenceRepository
 import dev.veneranative.data.comic.ComicCatalog
@@ -23,9 +26,11 @@ import dev.veneranative.data.comic.aliasMemoryKey
 import dev.veneranative.data.comic.parseComicAliases
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -56,6 +61,7 @@ class SourcesViewModel(
     val state: StateFlow<SourcesUiState> = _state.asStateFlow()
     private var screenPreferences = screenPreferences
     private var catalogEdited = false
+    private var catalogPreferencesLoaded = false
     private var lastAppliedLocation: String? = null
     private var catalogHistoryLoaded = false
     private var catalogJob: Job? = null
@@ -92,17 +98,24 @@ class SourcesViewModel(
 
             SourcesAction.Retry -> refresh()
 
+            SourcesAction.RefreshInstalled -> refresh(showLoading = false)
+
+            SourcesAction.SyncCatalog -> if (
+                catalogRepository != null && !catalogEdited && catalogPreferencesLoaded
+            ) restoreCatalog()
+
             SourcesAction.DismissMessage -> _state.update { it.copy(message = null) }
 
             is SourcesAction.CatalogLocationChanged -> {
                 catalogEdited = true
                 catalogJob?.cancel()
                 cancelComicSearch()
+                // Keep the entries that are already loaded: switching only takes effect after the
+                // new catalog answers, so a failed switch must not leave the page empty.
                 _state.update {
                     it.copy(
                         catalogLocation = action.value,
                         catalogStatus = CatalogStatus.Idle,
-                        catalogEntries = emptyList(),
                         comicQuery = "",
                         comicAliases = "",
                         comicAliasesEdited = false,
@@ -125,7 +138,6 @@ class SourcesViewModel(
                     it.copy(
                         catalogLocation = action.value,
                         catalogStatus = CatalogStatus.Idle,
-                        catalogEntries = emptyList(),
                         comicQuery = "",
                         comicAliases = "",
                         comicAliasesEdited = false,
@@ -143,14 +155,18 @@ class SourcesViewModel(
 
             SourcesAction.RefreshCatalog -> refreshCatalog()
 
-            is SourcesAction.InstallCatalogEntry ->
-                install(
-                    location = action.entry.scriptUrl,
-                    catalogLocation = action.entry.catalogLocation ?: _state.value.catalogLocation.trim(),
-                    expectedSourceId = _state.value.installedSourceFor(action.entry)?.sourceId,
-                )
+            is SourcesAction.InstallCatalogEntry -> installCatalogEntry(action.entry)
+
+            is SourcesAction.DismissCatalogInstallError -> _state.update {
+                it.copy(catalogInstallErrors = it.catalogInstallErrors - action.scriptUrl)
+            }
 
             SourcesAction.UpdateAllOutdated -> updateAllOutdated()
+
+            is SourcesAction.UpdateSource -> updateSource(action.sourceId)
+
+            is SourcesAction.DismissSourceError ->
+                _state.update { it.copy(sourceErrors = it.sourceErrors - action.sourceId) }
 
             is SourcesAction.ComicQueryChanged -> {
                 comicSearchJob?.cancel()
@@ -242,6 +258,7 @@ class SourcesViewModel(
             }
             if (catalogEdited) return@launch
             catalogHistoryLoaded = true
+            catalogPreferencesLoaded = true
             catalogJob?.cancel()
             _state.update {
                 it.copy(
@@ -452,6 +469,7 @@ class SourcesViewModel(
                 loginCheckOutcomes = current.loginCheckOutcomes + (sourceId to result),
                 loginCheckOutcome = result,
             ) }
+            persistLoginHealth(sourceId, result)
         }
     }
 
@@ -469,6 +487,9 @@ class SourcesViewModel(
                 dev.veneranative.data.source.SourceLoginOutcome.Failed -> "退出登录失败。"
             }
             _state.update { it.copy(accountActionInProgress = false, configuration = configuration ?: it.configuration, message = message) }
+            if (result == dev.veneranative.data.source.SourceLoginOutcome.Success ||
+                result == dev.veneranative.data.source.SourceLoginOutcome.SuccessCredentialsNotSaved
+            ) clearLoginHealth(sourceId)
         }
     }
 
@@ -488,13 +509,28 @@ class SourcesViewModel(
                         it.copy(
                             catalogEntries = result.entries,
                             catalogStatus = CatalogStatus.Ready,
+                            catalogFailure = null,
                             catalogHistory = history,
                         )
                     }
                     if (catalogHistoryLoaded || screenPreferences != null) persistCatalog(location)
                 }
                 is SourceCatalogResult.Failure -> _state.update {
-                    it.copy(catalogStatus = CatalogStatus.Failed)
+                    // Keep the entries already on screen: a failed refresh must not erase a list the
+                    // user can still use, and it must not pretend the last answer never existed.
+                    // A failed *switch* also restores the last working catalog, so the address shown
+                    // is always the address that produced the entries below it.
+                    val lastGood = lastAppliedLocation
+                    if (lastGood != null && lastGood != location) {
+                        it.copy(
+                            catalogLocation = lastGood,
+                            catalogStatus = CatalogStatus.Ready,
+                            catalogFailure = result.reason,
+                            message = "无法切换到该目录，仍使用原目录。",
+                        )
+                    } else {
+                        it.copy(catalogStatus = CatalogStatus.Failed, catalogFailure = result.reason)
+                    }
                 }
             }
         }
@@ -689,18 +725,160 @@ class SourcesViewModel(
         install(entry.scriptUrl, entry.catalogLocation, expectedSourceId = match.comic.key.sourceId)
     }
 
-    private fun refresh() {
-        _state.update { it.copy(status = SourcesStatus.Loading, message = null) }
+    private fun refresh(showLoading: Boolean = true) {
+        if (!showLoading && _state.value.status == SourcesStatus.Loading) return
+        if (showLoading) {
+            _state.update { it.copy(status = SourcesStatus.Loading, message = null) }
+        }
         viewModelScope.launch {
             runCatching { repository.installed() }
                 .onSuccess { sources ->
-                    _state.update { it.copy(status = SourcesStatus.Ready, sources = sources) }
-                }
-                .onFailure {
+                    // Login health is written by the settings page and survives leaving it. The home
+                    // list never runs a login check itself, so this is the only way a broken login
+                    // shows up before the user opens that source.
+                    val health = loadLoginHealth()
+                    val installedIds = sources.mapTo(mutableSetOf()) { it.sourceId }
                     _state.update {
-                        it.copy(status = SourcesStatus.Failed, message = "无法读取漫画源列表。")
+                        it.copy(
+                            status = SourcesStatus.Ready,
+                            sources = sources,
+                            loginCheckOutcomes = health.filterKeys(installedIds::contains),
+                            sourceErrors = it.sourceErrors.filterKeys(installedIds::contains),
+                        )
                     }
                 }
+                .onFailure {
+                    _state.update { current ->
+                        // A silent reload must not replace a readable list with a failure page.
+                        if (!showLoading && current.sources.isNotEmpty()) {
+                            current.copy(message = "无法刷新漫画源列表。")
+                        } else {
+                            current.copy(
+                                status = SourcesStatus.Failed,
+                                message = "无法读取漫画源列表。",
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    /** Broken login state is advisory, so storage problems must never block the source list. */
+    private suspend fun loadLoginHealth(): Map<SourceId, SourceLoginCheckOutcome> {
+        val preferences = screenPreferences ?: return emptyMap()
+        return try {
+            preferences.get(LOGIN_HEALTH_KEY)?.let(::decodeLoginHealth).orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private suspend fun persistLoginHealth(sourceId: SourceId, outcome: SourceLoginCheckOutcome) {
+        val preferences = screenPreferences ?: return
+        try {
+            preferenceWriteMutex.withLock {
+                val current = preferences.get(LOGIN_HEALTH_KEY)?.let(::decodeLoginHealth).orEmpty()
+                val updated = when (outcome) {
+                    SourceLoginCheckOutcome.Invalid, SourceLoginCheckOutcome.Failed ->
+                        current + (sourceId to outcome)
+                    SourceLoginCheckOutcome.Valid, SourceLoginCheckOutcome.Unsupported ->
+                        current - sourceId
+                }
+                if (updated.isEmpty()) {
+                    preferences.remove(LOGIN_HEALTH_KEY)
+                } else {
+                    preferences.put(LOGIN_HEALTH_KEY, encodeLoginHealth(updated))
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The current screen still shows the result; only the home badge is lost.
+        }
+    }
+
+    private suspend fun clearLoginHealth(sourceId: SourceId) {
+        val preferences = screenPreferences ?: return
+        try {
+            preferenceWriteMutex.withLock {
+                val current = preferences.get(LOGIN_HEALTH_KEY)?.let(::decodeLoginHealth).orEmpty()
+                if (sourceId in current) {
+                    val updated = current - sourceId
+                    if (updated.isEmpty()) {
+                        preferences.remove(LOGIN_HEALTH_KEY)
+                    } else {
+                        preferences.put(LOGIN_HEALTH_KEY, encodeLoginHealth(updated))
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Health is advisory; a stale badge disappears on the next successful check.
+        }
+    }
+
+    /**
+     * Installs or updates one catalog entry.
+     *
+     * The busy marker is the entry's script URL, not the whole page: another row stays installable
+     * and the source list keeps working. The repository serialises the actual writes, so a second
+     * install simply waits for its turn.
+     */
+    private fun installCatalogEntry(entry: SourceCatalogEntry) {
+        val current = _state.value
+        if (entry.scriptUrl in current.installingCatalogUrls) return
+        val catalogLocation = entry.catalogLocation ?: current.catalogLocation.trim()
+        if (catalogLocation.isEmpty()) {
+            _state.update {
+                it.copy(catalogInstallErrors = it.catalogInstallErrors + (entry.scriptUrl to "没有可用的来源目录。"))
+            }
+            return
+        }
+        val existing = current.installedSourceFor(entry)
+        val switching = existing != null && existing.catalogLocation != entry.catalogLocation
+        _state.update {
+            it.copy(
+                installingCatalogUrls = it.installingCatalogUrls + entry.scriptUrl,
+                catalogInstallErrors = it.catalogInstallErrors - entry.scriptUrl,
+                message = null,
+            )
+        }
+        viewModelScope.launch {
+            val outcome = runCatching {
+                repository.installFromCatalog(entry.scriptUrl, catalogLocation)
+            }.getOrNull()
+            val sources = runCatching { repository.installed() }.getOrDefault(_state.value.sources)
+            _state.update { state ->
+                val error = when (outcome) {
+                    is InstallOutcome.Success -> null
+                    is InstallOutcome.Failure -> outcome.error.toMessage()
+                    null -> "安装失败，请检查网络后重试。"
+                }
+                state.copy(
+                    installingCatalogUrls = state.installingCatalogUrls - entry.scriptUrl,
+                    sources = sources,
+                    status = SourcesStatus.Ready,
+                    catalogInstallErrors = if (error == null) {
+                        state.catalogInstallErrors - entry.scriptUrl
+                    } else {
+                        state.catalogInstallErrors + (entry.scriptUrl to error)
+                    },
+                    message = if (error == null) {
+                        val installed = (outcome as? InstallOutcome.Success)?.installed
+                        val name = installed?.name ?: entry.name
+                        when {
+                            switching -> "$name 已切换到此目录。"
+                            existing != null -> "$name 已更新至版本 ${installed?.version ?: entry.version.orEmpty()}。"
+                            else -> "$name 已安装。"
+                        }
+                    } else {
+                        state.message
+                    },
+                )
+            }
         }
     }
 
@@ -714,7 +892,9 @@ class SourcesViewModel(
         catalogLocation: String? = null,
         expectedSourceId: SourceId? = null,
     ) {
-        if (location.isEmpty() || _state.value.installing) return
+        if (location.isEmpty() || _state.value.installing ||
+            _state.value.updatingAll || _state.value.updatingSourceIds.isNotEmpty()
+        ) return
 
         val existing = _state.value.sources.firstOrNull {
             it.sourceId == expectedSourceId || (expectedSourceId == null && it.origin == location)
@@ -756,30 +936,98 @@ class SourcesViewModel(
     }
 
     /**
+     * Updates one source from the catalog entry that matches it.
+     *
+     * Only this row is busy; reading the source list, toggling another source or opening settings
+     * stays possible while the write is in flight. The repository serialises writes, so a row that
+     * has to wait simply keeps its spinner until its turn.
+     */
+    private fun updateSource(sourceId: SourceId) {
+        val current = _state.value
+        if (current.updatingAll || current.installing) return
+        if (sourceId in current.updatingSourceIds || sourceId in current.busySourceIds) return
+        val source = current.sources.firstOrNull { it.sourceId == sourceId } ?: return
+        val entry = current.catalogUpdateFor(source) ?: return
+        val catalogLocation = entry.catalogLocation ?: current.catalogLocation.trim()
+        if (catalogLocation.isEmpty()) {
+            _state.update {
+                it.copy(sourceErrors = it.sourceErrors + (sourceId to "此来源没有记录目录位置，无法更新。"))
+            }
+            return
+        }
+        _state.update {
+            it.copy(
+                updatingSourceIds = it.updatingSourceIds + sourceId,
+                sourceErrors = it.sourceErrors - sourceId,
+            )
+        }
+        viewModelScope.launch {
+            val outcome = runCatching {
+                repository.installFromCatalog(entry.scriptUrl, catalogLocation)
+            }.getOrNull()
+            val sources = runCatching { repository.installed() }.getOrDefault(_state.value.sources)
+            _state.update { state ->
+                state.copy(
+                    updatingSourceIds = state.updatingSourceIds - sourceId,
+                    sources = sources,
+                    sourceErrors = when (outcome) {
+                        is InstallOutcome.Success -> state.sourceErrors - sourceId
+                        is InstallOutcome.Failure ->
+                            state.sourceErrors + (sourceId to outcome.error.toMessage())
+                        null -> state.sourceErrors + (sourceId to "更新失败，请检查网络后重试。")
+                    },
+                )
+            }
+        }
+    }
+
+    /**
      * Updates every installed source that has a newer catalog version, one at a time.
      *
      * Reuses the same catalog/install path as a single update so signature and catalog switching
-     * behave identically. The whole batch is one busy window; a failure does not abort the rest.
+     * behave identically. Each finished source leaves the queue immediately; a failure is recorded
+     * on its row and does not abort the rest.
      */
     private fun updateAllOutdated() {
-        if (_state.value.installing) return
-        val targets = _state.value.sources.mapNotNull { source ->
-            val entry = _state.value.catalogUpdateFor(source) ?: return@mapNotNull null
-            Triple(entry, entry.catalogLocation ?: _state.value.catalogLocation.trim(), source.sourceId)
+        val current = _state.value
+        if (current.updatingAll || current.installing || current.updatingSourceIds.isNotEmpty()) return
+        val targets = current.sources.mapNotNull { source ->
+            val entry = current.catalogUpdateFor(source) ?: return@mapNotNull null
+            Triple(entry, entry.catalogLocation ?: current.catalogLocation.trim(), source.sourceId)
         }
         if (targets.isEmpty()) return
-        _state.update { it.copy(installing = true, message = null) }
+        val targetIds = targets.mapTo(mutableSetOf()) { it.third }
+        _state.update {
+            it.copy(
+                updatingAll = true,
+                updatingSourceIds = it.updatingSourceIds + targetIds,
+                sourceErrors = it.sourceErrors - targetIds,
+            )
+        }
         viewModelScope.launch {
             var updated = 0
             var failed = 0
             for ((entry, catalogLocation, sourceId) in targets) {
-                val outcome = runCatching { repository.installFromCatalog(entry.scriptUrl, catalogLocation) }.getOrNull()
-                if (outcome is InstallOutcome.Success) updated++ else failed++
+                val outcome = runCatching {
+                    repository.installFromCatalog(entry.scriptUrl, catalogLocation)
+                }.getOrNull()
+                if (outcome is InstallOutcome.Success) {
+                    updated++
+                } else {
+                    failed++
+                    val reason = (outcome as? InstallOutcome.Failure)?.error?.toMessage()
+                        ?: "更新失败，请检查网络后重试。"
+                    _state.update {
+                        it.copy(sourceErrors = it.sourceErrors + (sourceId to reason))
+                    }
+                }
+                _state.update { it.copy(updatingSourceIds = it.updatingSourceIds - sourceId) }
             }
             val sources = runCatching { repository.installed() }.getOrDefault(_state.value.sources)
-            _state.update { current ->
-                current.copy(
-                    installing = false,
+            _state.update { state ->
+                state.copy(
+                    updatingAll = false,
+                    updatingSourceIds = state.updatingSourceIds - targetIds,
                     sources = sources,
                     status = SourcesStatus.Ready,
                     message = buildString {
@@ -814,11 +1062,13 @@ class SourcesViewModel(
         _state.update { it.copy(busySourceIds = it.busySourceIds + sourceId, message = null) }
         viewModelScope.launch {
             val removed = repository.uninstall(sourceId)
+            if (removed) clearLoginHealth(sourceId)
             val sources = runCatching { repository.installed() }.getOrDefault(_state.value.sources)
             _state.update { current ->
                 current.copy(
                     busySourceIds = current.busySourceIds - sourceId,
                     sources = sources,
+                    loginCheckOutcomes = current.loginCheckOutcomes - sourceId,
                     message = if (removed) "漫画源已移除。" else "此漫画源已不在已安装列表中。",
                 )
             }
@@ -828,6 +1078,7 @@ class SourcesViewModel(
 
 private const val CATALOG_LOCATION_KEY = "sources.catalog.location"
 private const val CATALOG_HISTORY_KEY = "sources.catalog.history"
+private const val LOGIN_HEALTH_KEY = "sources.login.health"
 private const val COMIC_ALIAS_KEY_PREFIX = "sources.comic.aliases."
 private const val MAX_CATALOG_HISTORY = 10
 
@@ -847,6 +1098,31 @@ private fun mergeCatalogHistory(primary: List<String>, secondary: List<String>):
 
 private fun encodeCatalogHistory(history: List<String>): String =
     JsonArray(history.map(::JsonPrimitive)).toString()
+
+private fun encodeLoginHealth(
+    health: Map<SourceId, SourceLoginCheckOutcome>,
+): String = JsonObject(
+    health.mapNotNull { (sourceId, outcome) ->
+        val value = when (outcome) {
+            SourceLoginCheckOutcome.Invalid -> "invalid"
+            SourceLoginCheckOutcome.Failed -> "failed"
+            SourceLoginCheckOutcome.Valid, SourceLoginCheckOutcome.Unsupported -> return@mapNotNull null
+        }
+        sourceId.value to JsonPrimitive(value)
+    }.toMap(),
+).toString()
+
+private fun decodeLoginHealth(encoded: String): Map<SourceId, SourceLoginCheckOutcome> = runCatching {
+    Json.parseToJsonElement(encoded).jsonObject.mapNotNull { (sourceId, element) ->
+        if (sourceId.isBlank()) return@mapNotNull null
+        val outcome = when (element.jsonPrimitive.contentOrNull) {
+            "invalid" -> SourceLoginCheckOutcome.Invalid
+            "failed" -> SourceLoginCheckOutcome.Failed
+            else -> return@mapNotNull null
+        }
+        SourceId(sourceId) to outcome
+    }.toMap()
+}.getOrDefault(emptyMap())
 
 private fun mergeComicAliases(
     typed: List<String>,

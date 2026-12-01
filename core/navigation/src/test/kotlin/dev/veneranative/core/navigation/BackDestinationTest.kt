@@ -26,6 +26,7 @@ class BackDestinationTest {
         assertNull(backDestination(AppRoute.Home))
         for (route in listOf(
             AppRoute.Sources,
+            AppRoute.SourceDiscovery(),
             AppRoute.SourceComicSearch,
             AppRoute.Library,
             AppRoute.Downloads,
@@ -34,6 +35,7 @@ class BackDestinationTest {
         )) {
             assertEquals(when (route) {
                 AppRoute.Sources -> AppRoute.Profile
+                AppRoute.SourceDiscovery() -> AppRoute.Sources
                 AppRoute.SourceComicSearch -> AppRoute.Sources
                 AppRoute.Downloads -> AppRoute.Library
                 else -> AppRoute.Home

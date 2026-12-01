@@ -24,6 +24,15 @@ sealed interface AppRoute {
     /** Installed source management. */
     data object Sources : AppRoute
 
+    /**
+     * Browsing one source catalog for something to install.
+     *
+     * Separate from [Sources], which only answers what is installed: discovery carries a catalog
+     * that can change without rewriting the user's installed list. [catalogLocation] seeds the page
+     * from a catalog the user just added; null uses whatever catalog is already selected.
+     */
+    data class SourceDiscovery(val catalogLocation: String? = null) : AppRoute
+
     /** Search source catalogs for a specific comic without embedding the form in source lists. */
     data object SourceComicSearch : AppRoute
 

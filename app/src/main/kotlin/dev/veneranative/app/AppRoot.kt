@@ -62,6 +62,7 @@ import dev.veneranative.feature.profile.ProfileRoute
 import dev.veneranative.feature.reader.ReaderRoute
 import dev.veneranative.feature.search.SearchRoute
 import dev.veneranative.feature.search.SourceSwitchRoute
+import dev.veneranative.feature.sources.SourceDiscoveryRoute
 import dev.veneranative.feature.sources.SourceSettingsRoute
 import dev.veneranative.feature.sources.SourcesRoute
 import java.util.concurrent.atomic.AtomicReference
@@ -329,6 +330,7 @@ private fun AppNavHost(
                         catalogRepository = sourceCatalogRepository,
                         comicCatalog = catalog,
                         onOpenComic = { onRouteChange(AppRoute.ComicDetails(it)) },
+                        onOpenDiscovery = { onRouteChange(AppRoute.SourceDiscovery()) },
                         onSearchByComic = { onRouteChange(AppRoute.SourceComicSearch) },
                         onOpenSettings = { onRouteChange(AppRoute.SourceSettings(it)) },
                         screenPreferences = screenPreferences,
@@ -337,6 +339,14 @@ private fun AppNavHost(
                             scriptSelection = consume
                             scriptPicker.launch(arrayOf("application/javascript", "text/javascript", "text/plain"))
                         },
+                    )
+
+                    is AppRoute.SourceDiscovery -> SourceDiscoveryRoute(
+                        repository = sourceRepository,
+                        catalogRepository = sourceCatalogRepository,
+                        catalogLocation = current.catalogLocation,
+                        screenPreferences = screenPreferences,
+                        onBack = onBack,
                     )
 
                     AppRoute.SourceComicSearch -> SourcesRoute(

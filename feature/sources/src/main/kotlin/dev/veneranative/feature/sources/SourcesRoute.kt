@@ -27,12 +27,21 @@ fun SourcesRoute(
     screenPreferences: ScreenPreferenceRepository? = null,
     comicCatalog: ComicCatalog? = null,
     onOpenComic: (ComicKey) -> Unit = {},
+    onOpenDiscovery: () -> Unit = {},
     onSearchByComic: () -> Unit = {},
     onOpenSettings: (dev.veneranative.core.model.SourceId) -> Unit = {},
     searchOnly: Boolean = false,
 ) {
-    val viewModel: SourcesViewModel = viewModel { SourcesViewModel(repository, catalogRepository, screenPreferences, comicCatalog) }
+    val viewModel: SourcesViewModel = viewModel(key = if (searchOnly) "source-comic-search" else "sources-home") {
+        SourcesViewModel(repository, catalogRepository, screenPreferences, comicCatalog)
+    }
     LaunchedEffect(screenPreferences) { screenPreferences?.let(viewModel::attachScreenPreferences) }
+    // Installs happen on other routes; returning to the list must show what was installed without
+    // flashing a loader or throwing away a readable list.
+    LaunchedEffect(Unit) {
+        viewModel.onAction(SourcesAction.RefreshInstalled)
+        if (!searchOnly) viewModel.onAction(SourcesAction.SyncCatalog)
+    }
     val state by viewModel.state.collectAsStateWithLifecycle()
     if (searchOnly) {
         ComicSourceSearchScreen(
@@ -47,14 +56,10 @@ fun SourcesRoute(
             state = state,
             onAction = viewModel::onAction,
             onBack = onBack,
-            onSearchByComic = onSearchByComic,
+            onOpenDiscovery = onOpenDiscovery,
+            onOpenComicSearch = onSearchByComic,
             onOpenSettings = onOpenSettings,
-            onChooseScript = {
-                onRequestScript { location ->
-                    viewModel.onAction(SourcesAction.InstallLocationChanged(location))
-                    viewModel.onAction(SourcesAction.Install)
-                }
-            },
+            onRequestScript = onRequestScript,
             modifier = modifier,
         )
     }

@@ -21,6 +21,9 @@ class AppRouteEncodingTest {
     private val routes = listOf(
         AppRoute.Home,
         AppRoute.Sources,
+        AppRoute.SourceDiscovery(),
+        AppRoute.SourceDiscovery("https://cdn.example/catalog/index.json"),
+        AppRoute.SourceDiscovery("https://cdn.example/catalog/id:with:colons.json"),
         AppRoute.SourceComicSearch,
         AppRoute.SourceSettings(SourceId("demo")),
         AppRoute.SourceSettings(SourceId("id:with:colons")),
@@ -86,6 +89,20 @@ class AppRouteEncodingTest {
     fun `no source selected stays distinguishable from a source named empty`() {
         assertEquals(AppRoute.Explore(null), decodeAppRoute("explore:"))
         assertEquals(AppRoute.SourceSettings(null), decodeAppRoute("source-settings:"))
+        assertEquals(AppRoute.SourceDiscovery(), decodeAppRoute("source-discovery:"))
+    }
+
+    @Test
+    fun `discovery keeps the catalog address it was opened with`() {
+        val location = "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json"
+        assertEquals(
+            "source-discovery:https%3A//cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json",
+            AppRoute.SourceDiscovery(location).encode(),
+        )
+        assertEquals(
+            AppRoute.SourceDiscovery(location),
+            decodeAppRoute(AppRoute.SourceDiscovery(location).encode()),
+        )
     }
 
     @Test

@@ -18,6 +18,7 @@ fun backDestination(
     AppRoute.Home -> null
     AppRoute.Library, AppRoute.Profile, AppRoute.ReadingHistory -> AppRoute.Home
     AppRoute.Sources -> AppRoute.Profile
+    is AppRoute.SourceDiscovery -> AppRoute.Sources
     AppRoute.SourceComicSearch -> AppRoute.Sources
     is AppRoute.SourceSettings -> AppRoute.Sources
     AppRoute.Backup, AppRoute.About -> AppRoute.Profile

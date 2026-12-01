@@ -22,6 +22,7 @@ import dev.veneranative.core.model.SourceId
 fun AppRoute.encode(): String = when (this) {
     AppRoute.Home -> "home"
     AppRoute.Sources -> "sources"
+    is AppRoute.SourceDiscovery -> "source-discovery:${catalogLocation.escape()}"
     AppRoute.SourceComicSearch -> "source-comic-search"
     is AppRoute.SourceSettings -> "source-settings:${sourceId?.value.escape()}"
     AppRoute.Library -> "library"
@@ -58,6 +59,9 @@ fun decodeAppRoute(encoded: String): AppRoute? {
     return when (parts.firstOrNull()) {
         "home" -> AppRoute.Home
         "sources" -> AppRoute.Sources
+        "source-discovery" -> AppRoute.SourceDiscovery(
+            parts.getOrNull(1)?.unescapeOrNull()?.takeIf(String::isNotEmpty)
+        )
         "source-comic-search" -> AppRoute.SourceComicSearch
         "source-settings" -> AppRoute.SourceSettings(
             parts.getOrNull(1)?.unescapeOrNull()?.takeIf(String::isNotEmpty)?.let(::SourceId)

@@ -18,6 +18,15 @@ sealed interface SourcesAction {
 
     data object Retry : SourcesAction
 
+    /** Reloads the installed list when a page becomes visible again, without flashing a loader. */
+    data object RefreshInstalled : SourcesAction
+
+    /**
+     * Reloads the catalog location saved by the discovery page, so update detection on the home
+     * page follows a switch made in another route. Ignored once this ViewModel edits its own catalog.
+     */
+    data object SyncCatalog : SourcesAction
+
     data object DismissMessage : SourcesAction
 
     data class CatalogLocationChanged(val value: String) : SourcesAction
@@ -27,7 +36,10 @@ sealed interface SourcesAction {
     data object RefreshCatalog : SourcesAction
 
     data class InstallCatalogEntry(val entry: SourceCatalogEntry) : SourcesAction
+    data class DismissCatalogInstallError(val scriptUrl: String) : SourcesAction
     data object UpdateAllOutdated : SourcesAction
+    data class UpdateSource(val sourceId: SourceId) : SourcesAction
+    data class DismissSourceError(val sourceId: SourceId) : SourcesAction
 
     data class ComicQueryChanged(val query: String) : SourcesAction
     data class ComicAliasesChanged(val aliases: String) : SourcesAction

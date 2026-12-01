@@ -4,6 +4,7 @@ import dev.veneranative.core.model.InstalledSource
 import dev.veneranative.core.model.SourceId
 import dev.veneranative.core.model.InstalledSourceConfiguration
 import dev.veneranative.data.source.SourceCatalogEntry
+import dev.veneranative.data.source.SourceCatalogFailure
 import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
 import dev.veneranative.data.comic.ComicAvailabilityRow
 import dev.veneranative.data.comic.ComicAvailabilityState
@@ -20,8 +21,18 @@ data class SourcesUiState(
     val installing: Boolean = false,
     /** Sources with a pending enable/disable or uninstall. */
     val busySourceIds: Set<SourceId> = emptySet(),
+    /** Sources whose catalog update is running. Kept apart from [installing] so one update never locks the page. */
+    val updatingSourceIds: Set<SourceId> = emptySet(),
+    val updatingAll: Boolean = false,
+    /** Catalog entries whose install is running, keyed by script URL; only that row is busy. */
+    val installingCatalogUrls: Set<String> = emptySet(),
+    /** Catalog install failures, keyed by script URL, so the failing row can explain itself. */
+    val catalogInstallErrors: Map<String, String> = emptyMap(),
+    /** Per-row update/enable failures, shown under the source they belong to. */
+    val sourceErrors: Map<SourceId, String> = emptyMap(),
     val catalogEntries: List<SourceCatalogEntry> = emptyList(),
     val catalogStatus: CatalogStatus = CatalogStatus.Idle,
+    val catalogFailure: SourceCatalogFailure? = null,
     val catalogLocation: String = defaultVeneraSourceCatalogUrl(),
     val catalogHistory: List<String> = emptyList(),
     val comicQuery: String = "",
@@ -71,6 +82,17 @@ data class SourcesUiState(
         } ?: false
 
     val catalogUpdateCount: Int get() = sources.count { catalogUpdateFor(it) != null }
+
+    val loginBrokenCount: Int get() = sources.count {
+        val outcome = loginCheckOutcomes[it.sourceId]
+        outcome == dev.veneranative.data.source.SourceLoginCheckOutcome.Invalid ||
+            outcome == dev.veneranative.data.source.SourceLoginCheckOutcome.Failed
+    }
+
+    val enabledCount: Int get() = sources.count { it.enabled }
+
+    fun isBusy(sourceId: SourceId): Boolean =
+        sourceId in busySourceIds || sourceId in updatingSourceIds
 
     val comicReadableSourceCount: Int
         get() = comicSearchRows.count { it.readableCandidates.isNotEmpty() }

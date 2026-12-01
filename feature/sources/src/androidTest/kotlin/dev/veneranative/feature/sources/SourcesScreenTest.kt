@@ -1,20 +1,20 @@
 package dev.veneranative.feature.sources
 
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTextInput
 import dev.veneranative.core.designsystem.VeneraNativeTheme
 import dev.veneranative.core.model.InstalledSource
 import dev.veneranative.core.model.SourceId
 import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -40,12 +40,11 @@ class SourcesScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
         composeRule.onNodeWithTag(LOADING_TAG).assertIsDisplayed()
     }
 
     @Test
-    fun `an empty list explains how to install a source`() {
+    fun `an empty list offers adding and importing with one clear entry`() {
         composeRule.setContent {
             VeneraNativeTheme {
                 SourcesScreen(
@@ -56,10 +55,11 @@ class SourcesScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("还没有安装漫画源。打开“发现来源”选择安装，或点击右上角 + 导入文件。").assertIsDisplayed()
-        composeRule.onNodeWithText("发现漫画源").performClick()
-        composeRule.onNodeWithText("在线目录").assertIsDisplayed()
+        composeRule.onNodeWithText("还没有安装漫画源").assertIsDisplayed()
+        composeRule.onNodeWithTag(EMPTY_ADD_TAG).performClick()
+        composeRule.onNodeWithText("浏览来源目录").assertIsDisplayed()
+        composeRule.onNodeWithText("按作品查找来源").assertIsDisplayed()
+        composeRule.onNodeWithText("从链接安装").assertIsDisplayed()
     }
 
     @Test
@@ -68,18 +68,14 @@ class SourcesScreenTest {
         composeRule.setContent {
             VeneraNativeTheme {
                 SourcesScreen(
-                    state = SourcesUiState(
-                        status = SourcesStatus.Failed,
-                        message = "The source list could not be read.",
-                    ),
+                    state = SourcesUiState(status = SourcesStatus.Failed),
                     onAction = { actions += it },
                     onBack = {},
                 )
             }
         }
 
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("无法读取已安装的漫画源。").assertIsDisplayed()
+        composeRule.onNodeWithText("无法读取本机来源列表。").assertIsDisplayed()
         composeRule.onNodeWithText("重试").performClick()
 
         assertEquals(listOf(SourcesAction.Retry), actions)
@@ -97,60 +93,41 @@ class SourcesScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
         composeRule.onNodeWithText("Demo Source").assertIsDisplayed()
-        composeRule.onNodeWithText("版本 1.2.3").assertIsDisplayed()
+        composeRule.onNodeWithText("v1.2.3").assertIsDisplayed()
     }
 
     @Test
-    fun `install stays disabled until a location is typed`() {
-        composeRule.setContent {
-            VeneraNativeTheme {
-                SourcesScreen(
-                    state = SourcesUiState(status = SourcesStatus.Ready),
-                    onAction = {},
-                    onBack = {},
-                )
-            }
-        }
-
-        composeRule.onNodeWithTag(AVAILABLE_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("手动安装").performClick()
-        composeRule.onNodeWithTag(MANUAL_INSTALL_TAG).assertIsNotEnabled()
-    }
-
-    @Test
-    fun `catalog entry is visible and install dispatches its resolved script URL`() {
+    fun `the switch toggles in place while tapping the card opens its settings page`() {
         val actions = mutableListOf<SourcesAction>()
-        val entry = SourceCatalogEntry("MangaDex", "manga_dex", "1.2.0", "Public source", "https://cdn.example/manga_dex.js")
+        val opened = mutableListOf<SourceId>()
         composeRule.setContent {
             VeneraNativeTheme {
                 SourcesScreen(
-                    state = SourcesUiState(
-                        status = SourcesStatus.Ready,
-                        catalogStatus = CatalogStatus.Ready,
-                        catalogEntries = listOf(entry),
-                    ),
+                    state = SourcesUiState(status = SourcesStatus.Ready, sources = listOf(SOURCE)),
                     onAction = { actions += it },
                     onBack = {},
+                    onOpenSettings = { opened += it },
                 )
             }
         }
 
-        composeRule.onNodeWithTag(AVAILABLE_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("MangaDex").assertIsDisplayed()
-        composeRule.onNodeWithTag(CATALOG_INSTALL_TAG).performClick()
+        // The switch only enables/disables; it never navigates to the settings page.
+        composeRule.onNodeWithTag(SOURCE_ENABLED_TAG).performClick()
+        assertEquals(listOf(SourcesAction.SetEnabled(SOURCE.sourceId, false)), actions)
+        assertEquals(emptyList<SourceId>(), opened)
 
-        assertEquals(listOf(SourcesAction.InstallCatalogEntry(entry)), actions)
+        composeRule.onNodeWithText("Demo Source").performClick()
+        assertEquals(listOf(SOURCE.sourceId), opened)
+        assertEquals(listOf(SourcesAction.SetEnabled(SOURCE.sourceId, false)), actions)
     }
 
     @Test
-    fun `source from another catalog shows a switch action without an update label`() {
+    fun `an update chip updates that source without leaving the list`() {
         val actions = mutableListOf<SourcesAction>()
-        val currentCatalog = "https://catalog.example/active/index.json"
-        val otherCatalog = "https://catalog.example/other/index.json"
-        val entry = SourceCatalogEntry("MangaDex", "manga_dex", "3.0.0", null, "https://cdn.example/manga.js", currentCatalog)
-        val installed = SOURCE.copy(sourceId = SourceId("manga_dex"), name = "MangaDex", catalogLocation = otherCatalog)
+        val catalog = defaultVeneraSourceCatalogUrl()
+        val installed = SOURCE.copy(catalogLocation = catalog)
+        val entry = SourceCatalogEntry("Demo Source", "demo", "2.0.0", null, "https://cdn.example/demo.js", catalog)
         composeRule.setContent {
             VeneraNativeTheme {
                 SourcesScreen(
@@ -158,7 +135,7 @@ class SourcesScreenTest {
                         status = SourcesStatus.Ready,
                         sources = listOf(installed),
                         catalogStatus = CatalogStatus.Ready,
-                        catalogLocation = currentCatalog,
+                        catalogLocation = catalog,
                         catalogEntries = listOf(entry),
                     ),
                     onAction = { actions += it },
@@ -167,87 +144,14 @@ class SourcesScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag(AVAILABLE_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("已在其他目录安装").assertIsDisplayed()
-        composeRule.onNodeWithText("切换").performClick()
-        composeRule.onAllNodesWithText("更新至 3.0.0").assertCountEquals(0)
-        assertEquals(listOf(SourcesAction.InstallCatalogEntry(entry)), actions)
+        composeRule.onNodeWithText("可更新 2.0.0").assertIsDisplayed()
+        composeRule.onNodeWithTag(SOURCE_UPDATE_TAG).performClick()
+
+        assertEquals(listOf(SourcesAction.UpdateSource(SOURCE.sourceId)), actions)
     }
 
     @Test
-    fun `catalog history is hidden until switching and current directory is shown alone`() {
-        val actions = mutableListOf<SourcesAction>()
-        val currentCatalog = defaultVeneraSourceCatalogUrl()
-        val otherCatalog = "https://catalog.example/other/index.json"
-        composeRule.setContent {
-            VeneraNativeTheme {
-                SourcesScreen(
-                    state = SourcesUiState(
-                        status = SourcesStatus.Ready,
-                        catalogStatus = CatalogStatus.Ready,
-                        catalogLocation = currentCatalog,
-                        catalogHistory = listOf(currentCatalog, otherCatalog),
-                    ),
-                    onAction = { actions += it },
-                    onBack = {},
-                )
-            }
-        }
-
-        composeRule.onNodeWithTag(AVAILABLE_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("当前漫画源目录").assertIsDisplayed()
-        composeRule.onAllNodesWithText("历史目录").assertCountEquals(0)
-        composeRule.onNodeWithText("切换").performClick()
-        composeRule.onNodeWithText(otherCatalog).performClick()
-
-        assertEquals(listOf(SourcesAction.SelectCatalogLocation(otherCatalog)), actions)
-    }
-
-    @Test
-    fun `adding a catalog opens a dialog and immediately loads the entered address`() {
-        val actions = mutableListOf<SourcesAction>()
-        composeRule.setContent {
-            VeneraNativeTheme {
-                SourcesScreen(
-                    state = SourcesUiState(status = SourcesStatus.Ready, catalogStatus = CatalogStatus.Ready),
-                    onAction = { actions += it },
-                    onBack = {},
-                )
-            }
-        }
-
-        composeRule.onNodeWithTag(AVAILABLE_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("添加").performClick()
-        composeRule.onNodeWithText("目录地址").performTextInput("https://catalog.example/new/index.json")
-        composeRule.onNodeWithText("添加并使用").performClick()
-
-        assertEquals(
-            listOf(
-                SourcesAction.CatalogLocationChanged("https://catalog.example/new/index.json"),
-                SourcesAction.RefreshCatalog,
-            ),
-            actions,
-        )
-    }
-
-    @Test
-    fun `installed sources live in their own full-height section`() {
-        composeRule.setContent {
-            VeneraNativeTheme {
-                SourcesScreen(
-                    state = SourcesUiState(status = SourcesStatus.Ready, sources = listOf(SOURCE)),
-                    onAction = {},
-                    onBack = {},
-                )
-            }
-        }
-
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
-        composeRule.onNodeWithText("Demo Source").assertIsDisplayed()
-    }
-
-    @Test
-    fun `update all banner appears with two outdated sources and dispatches the batch action`() {
+    fun `two outdated sources offer one summary action and hide it when nothing needs attention`() {
         val actions = mutableListOf<SourcesAction>()
         val catalog = defaultVeneraSourceCatalogUrl()
         val a = SOURCE.copy(sourceId = SourceId("a"), name = "A", catalogLocation = catalog)
@@ -272,42 +176,58 @@ class SourcesScreenTest {
             }
         }
 
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
-        composeRule.onNodeWithTag(UPDATE_ALL_BANNER_TAG).assertIsDisplayed()
+        composeRule.onNodeWithTag(SUMMARY_TAG).assertIsDisplayed()
         composeRule.onNodeWithText("全部更新").performClick()
 
         assertEquals(listOf(SourcesAction.UpdateAllOutdated), actions)
+        composeRule.onAllNodesWithText("全部更新").assertCountEquals(1)
     }
 
     @Test
-    fun `the switch toggles in place while tapping the card opens its settings page`() {
+    fun `sorting is an explicit mode that hides switches and shows handles`() {
+        composeRule.setContent {
+            VeneraNativeTheme {
+                SourcesScreen(
+                    state = SourcesUiState(
+                        status = SourcesStatus.Ready,
+                        sources = listOf(SOURCE, SOURCE.copy(sourceId = SourceId("second"), name = "Second")),
+                    ),
+                    onAction = {},
+                    onBack = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("排序").performClick()
+        composeRule.onNodeWithText("排序来源").assertIsDisplayed()
+        composeRule.onAllNodesWithTag(SOURCE_DRAG_HANDLE_TAG).assertCountEquals(2)
+        composeRule.onAllNodesWithTag(SOURCE_ENABLED_TAG).assertCountEquals(0)
+        composeRule.onNodeWithTag(SORT_DONE_TAG).performClick()
+        composeRule.onNodeWithText("漫画源").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a per-source update failure is shown next to that source with retry`() {
         val actions = mutableListOf<SourcesAction>()
-        val opened = mutableListOf<SourceId>()
+        val error = "网络不可用，更新失败。"
         composeRule.setContent {
             VeneraNativeTheme {
                 SourcesScreen(
                     state = SourcesUiState(
                         status = SourcesStatus.Ready,
                         sources = listOf(SOURCE),
-                        configuration = null,
+                        sourceErrors = mapOf(SOURCE.sourceId to error),
                     ),
                     onAction = { actions += it },
                     onBack = {},
-                    onOpenSettings = { opened += it },
                 )
             }
         }
 
-        composeRule.onNodeWithTag(INSTALLED_SECTION_TAG).performClick()
-        // The switch only enables/disables; it never navigates to the settings page.
-        composeRule.onNodeWithTag(SOURCE_ENABLED_TAG).performClick()
-        assertEquals(listOf(SourcesAction.SetEnabled(SOURCE.sourceId, false)), actions)
-        assertEquals(emptyList<SourceId>(), opened)
-
-        // The name block is the settings entry now, and it routes instead of expanding in place.
-        composeRule.onNodeWithText("Demo Source").performClick()
-        assertEquals(listOf(SOURCE.sourceId), opened)
-        assertEquals(listOf(SourcesAction.SetEnabled(SOURCE.sourceId, false)), actions)
+        composeRule.onNodeWithTag(SOURCE_ERROR_TAG).assertIsDisplayed()
+        composeRule.onNodeWithText(error).assertIsDisplayed()
+        composeRule.onNodeWithText("重试").performClick()
+        assertTrue(actions.contains(SourcesAction.UpdateSource(SOURCE.sourceId)))
     }
 
     private companion object {
