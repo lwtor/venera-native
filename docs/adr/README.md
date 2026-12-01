@@ -22,6 +22,7 @@ ADR 记录已经接受或需要长期保留上下文的架构决定。
 | [ADR-0017](0017-github-release-self-update.md) | GitHub Release 应用内自升级 | Accepted |
 | [ADR-0018](0018-release-signing-vault.md) | Release 签名备份与强制证书检查 | Accepted |
 | [ADR-0022](0022-source-management-routes-and-state.md) | 来源管理页面独立路由与按对象操作状态 | Accepted |
+| [ADR-0024](0024-source-cookie-persistence-and-reader-relogin.md) | 每来源 Cookie 加密持久化与阅读时自动重新登录 | Accepted |
 
 ## 编写规则
 

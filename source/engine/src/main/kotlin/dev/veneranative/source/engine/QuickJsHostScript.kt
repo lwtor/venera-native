@@ -802,6 +802,20 @@ internal object QuickJsHostScript {
             },
             getCookies: function (url) {
               return callHost("http.getCookies", { url: String(url) });
+            },
+            setCookies: function (url, cookies) {
+              var values = Array.isArray(cookies) ? cookies.map(function (cookie) {
+                cookie = cookie || {};
+                return {
+                  name: String(cookie.name || ""),
+                  value: cookie.value === undefined || cookie.value === null ? "" : String(cookie.value),
+                  domain: String(cookie.domain || "")
+                };
+              }) : [];
+              return callHost("http.setCookies", { url: String(url), cookies: values });
+            },
+            deleteCookies: function (url) {
+              return callHost("http.deleteCookies", { url: String(url) });
             }
           });
 

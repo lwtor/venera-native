@@ -89,6 +89,16 @@ class SourceNetworkExecutor(
         return cookieJars.forSource(sourceId).loadForRequest(parsed)
     }
 
+    fun setCookies(sourceId: SourceId, url: String, cookies: List<Cookie>) {
+        val parsed = url.toHttpUrlOrNull() ?: return
+        cookieJars.setForRequest(sourceId, parsed, cookies)
+    }
+
+    fun deleteCookies(sourceId: SourceId, url: String) {
+        val parsed = url.toHttpUrlOrNull() ?: return
+        cookieJars.deleteForRequest(sourceId, parsed)
+    }
+
     fun clearSource(sourceId: SourceId) {
         val calls = synchronized(activeCalls) {
             epochs[sourceId] = (epochs[sourceId] ?: 0L) + 1L

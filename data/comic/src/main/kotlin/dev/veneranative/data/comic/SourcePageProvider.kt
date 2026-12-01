@@ -7,8 +7,10 @@ import dev.veneranative.core.model.ChapterRef
 import dev.veneranative.core.model.ComicPage
 import dev.veneranative.core.model.PageImageSizer
 import dev.veneranative.core.model.PageProvider
+import dev.veneranative.core.model.SourceId
 import dev.veneranative.core.model.SourcePage
 import dev.veneranative.source.api.SourceOutcome
+import dev.veneranative.source.api.SourceRuntimeError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -24,9 +26,20 @@ class SourcePageProvider(
     private val chapterTitle: suspend (ChapterKey) -> String = { chapter -> chapter.remoteId.value },
     /** Application-owned scope keeps chapter warm-up alive when the current reader route leaves. */
     private val prefetchScope: CoroutineScope? = null,
+    /**
+     * Re-authenticates a source with credentials the user already saved.
+     *
+     * Returns true only when login succeeded. The callback belongs to the assembly layer because
+     * only it can reach both the reader path and the source repository.
+     */
+    private val relogin: (suspend (SourceId) -> Boolean)? = null,
+    private val reloginCooldownMillis: Long = DEFAULT_RELOGIN_COOLDOWN_MILLIS,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : PageProvider {
 
     private val chapterLoadMutex = Mutex()
+    private val reloginMutex = Mutex()
+    private val lastReloginAttempts = mutableMapOf<SourceId, Long>()
     private var prefetchedChapter: Pair<ChapterRef.Remote, ChapterContent>? = null
 
     override suspend fun loadChapter(chapter: ChapterRef): ChapterContent {
@@ -72,7 +85,7 @@ class SourcePageProvider(
 
     private suspend fun loadChapterFromSource(ref: ChapterRef.Remote): ChapterContent {
         val key = ref.key
-        val references = sourceValue { catalog.pages(key) }
+        val references = loadPageReferences(key)
         if (references.isEmpty()) throw IllegalStateException("Source returned no pages")
         val pages = references.mapIndexed { index, reference ->
             ComicPage(
@@ -114,6 +127,39 @@ class SourcePageProvider(
         )
     }
 
+    /**
+     * A source whose session expired answers the page call with "login required" instead of a
+     * transport error. When the user previously saved credentials, the reader can recover without
+     * sending them back through the settings screen: log in once and retry the same call.
+     */
+    private suspend fun loadPageReferences(key: ChapterKey): List<SourcePage> {
+        return try {
+            sourceValue { catalog.pages(key) }
+        } catch (failure: SourceLoadException) {
+            if (!failure.isLoginRequired() || !reloginWithSavedCredentials(key.comicKey.sourceId)) {
+                throw failure
+            }
+            sourceValue { catalog.pages(key) }
+        }
+    }
+
+    private suspend fun reloginWithSavedCredentials(sourceId: SourceId): Boolean {
+        val relogin = relogin ?: return false
+        return reloginMutex.withLock {
+            val now = clock()
+            val lastAttempt = lastReloginAttempts[sourceId]
+            if (lastAttempt != null && now - lastAttempt < reloginCooldownMillis) return@withLock false
+            lastReloginAttempts[sourceId] = now
+            try {
+                relogin(sourceId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
     /** Source Core owns retries and recovery; this layer only maps the final outcome. */
     private suspend fun <T> sourceValue(call: suspend () -> SourceOutcome<T>): T {
         return when (val outcome = call()) {
@@ -134,6 +180,26 @@ class SourcePageProvider(
 
     override suspend fun prefetch(page: ComicPage) { resolve(page) }
 
+    private companion object {
+        const val DEFAULT_RELOGIN_COOLDOWN_MILLIS = 30_000L
+    }
+}
+
+/**
+ * Source scripts signal this condition by throwing a localized string, so the reader has to
+ * recognize the wording rather than a typed error. Only a thrown script message is matched;
+ * transport and engine failures never trigger a login.
+ */
+private val LOGIN_REQUIRED_MARKERS = listOf(
+    "需要登录", "需要登陆", "请先登录", "请先登陆", "请登录", "请登陆",
+    "登录后阅读", "登录后查看", "未登录", "登录已失效", "登录已过期",
+    "login required", "log in required", "login needed", "not logged in",
+    "please log in", "please login", "session expired", "unauthorized",
+)
+
+private fun SourceLoadException.isLoginRequired(): Boolean {
+    val message = (error as? SourceRuntimeError.ScriptExecution)?.message ?: return false
+    return LOGIN_REQUIRED_MARKERS.any { marker -> message.contains(marker, ignoreCase = true) }
 }
 
 private fun Chapter.toChapterRef(): ChapterRef.Remote = ChapterRef.Remote(key, group)

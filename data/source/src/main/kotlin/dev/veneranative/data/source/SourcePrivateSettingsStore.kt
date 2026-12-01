@@ -22,6 +22,9 @@ interface SourcePrivateSettingsStore {
     fun readLoginCredentials(sourceId: SourceId): Pair<String, String>? = null
     fun writeLoginCredentials(sourceId: SourceId, account: String, password: String) = Unit
     fun clearLoginCredentials(sourceId: SourceId) = Unit
+    fun readCookieJar(sourceId: SourceId): String? = null
+    fun writeCookieJar(sourceId: SourceId, payload: String) = Unit
+    fun clearCookieJar(sourceId: SourceId) = Unit
     fun clear(sourceId: SourceId)
 }
 
@@ -29,6 +32,7 @@ class InMemorySourcePrivateSettingsStore : SourcePrivateSettingsStore {
     private val values = mutableMapOf<SourceId, Map<String, String>>()
     private val data = mutableMapOf<SourceId, String>()
     private val credentials = mutableMapOf<SourceId, Pair<String, String>>()
+    private val cookieJars = mutableMapOf<SourceId, String>()
     @Synchronized override fun read(sourceId: SourceId) = values[sourceId].orEmpty()
     @Synchronized override fun write(sourceId: SourceId, values: Map<String, String>) { this.values[sourceId] = values.toMap() }
     @Synchronized override fun readSourceData(sourceId: SourceId) = data[sourceId] ?: "{}"
@@ -38,7 +42,12 @@ class InMemorySourcePrivateSettingsStore : SourcePrivateSettingsStore {
         credentials[sourceId] = account to password
     }
     @Synchronized override fun clearLoginCredentials(sourceId: SourceId) { credentials.remove(sourceId) }
-    @Synchronized override fun clear(sourceId: SourceId) { values.remove(sourceId); data.remove(sourceId); credentials.remove(sourceId) }
+    @Synchronized override fun readCookieJar(sourceId: SourceId) = cookieJars[sourceId]
+    @Synchronized override fun writeCookieJar(sourceId: SourceId, payload: String) { cookieJars[sourceId] = payload }
+    @Synchronized override fun clearCookieJar(sourceId: SourceId) { cookieJars.remove(sourceId) }
+    @Synchronized override fun clear(sourceId: SourceId) {
+        values.remove(sourceId); data.remove(sourceId); credentials.remove(sourceId); cookieJars.remove(sourceId)
+    }
 }
 
 class AndroidSourcePrivateSettingsStore(context: Context) : SourcePrivateSettingsStore {
@@ -178,10 +187,61 @@ class AndroidSourcePrivateSettingsStore(context: Context) : SourcePrivateSetting
         check(preferences.edit().remove(credentialsPreferenceKey(sourceId)).commit()) { "Could not clear source login credentials." }
     }
 
+    @Synchronized
+    override fun readCookieJar(sourceId: SourceId): String? {
+        val encoded = preferences.getString(cookieJarPreferenceKey(sourceId), null) ?: return null
+        return runCatching {
+            val blob = Base64.decode(encoded, Base64.NO_WRAP)
+            require(blob.size > NONCE_BYTES)
+            val nonce = blob.copyOfRange(0, NONCE_BYTES)
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.DECRYPT_MODE, loadOrCreateKey(), GCMParameterSpec(TAG_BITS, nonce))
+                updateAAD(aad(sourceId, "cookies"))
+            }
+            val plain = cipher.doFinal(blob.copyOfRange(NONCE_BYTES, blob.size))
+            require(plain.size <= MAX_COOKIE_JAR_BYTES)
+            String(plain, Charsets.UTF_8)
+        }.getOrElse {
+            clearCookieJar(sourceId)
+            null
+        }
+    }
+
+    @Synchronized
+    override fun writeCookieJar(sourceId: SourceId, payload: String) {
+        val plain = payload.toByteArray(Charsets.UTF_8)
+        require(plain.size <= MAX_COOKIE_JAR_BYTES) { "Source cookie jar exceeded the allowed size." }
+        if (readCookieJar(sourceId) == payload) return
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, loadOrCreateKey())
+            updateAAD(aad(sourceId, "cookies"))
+        }
+        val encrypted = cipher.doFinal(plain)
+        val blob = ByteArray(cipher.iv.size + encrypted.size)
+        cipher.iv.copyInto(blob)
+        encrypted.copyInto(blob, cipher.iv.size)
+        check(preferences.edit().putString(cookieJarPreferenceKey(sourceId), Base64.encodeToString(blob, Base64.NO_WRAP)).commit()) {
+            "Could not save source cookies."
+        }
+    }
+
+    @SuppressLint("ApplySharedPref")
+    @Synchronized
+    override fun clearCookieJar(sourceId: SourceId) {
+        check(preferences.edit().remove(cookieJarPreferenceKey(sourceId)).commit()) { "Could not clear source cookies." }
+    }
+
     @SuppressLint("ApplySharedPref")
     @Synchronized
     override fun clear(sourceId: SourceId) {
-        check(preferences.edit().remove(preferenceKey(sourceId)).remove(dataPreferenceKey(sourceId)).remove(credentialsPreferenceKey(sourceId)).commit()) {
+        check(
+            preferences.edit()
+                .remove(preferenceKey(sourceId))
+                .remove(dataPreferenceKey(sourceId))
+                .remove(credentialsPreferenceKey(sourceId))
+                .remove(cookieJarPreferenceKey(sourceId))
+                .commit(),
+        ) {
             "Could not clear source private data."
         }
     }
@@ -199,6 +259,8 @@ class AndroidSourcePrivateSettingsStore(context: Context) : SourcePrivateSetting
     private fun dataPreferenceKey(sourceId: SourceId): String = preferenceKey(sourceId) + "_data"
 
     private fun credentialsPreferenceKey(sourceId: SourceId): String = preferenceKey(sourceId) + "_login"
+
+    private fun cookieJarPreferenceKey(sourceId: SourceId): String = preferenceKey(sourceId) + "_cookies"
 
     private fun aad(sourceId: SourceId, purpose: String = "settings") =
         "venera-native-source-$purpose-v1:${sourceId.value}".toByteArray(Charsets.UTF_8)
@@ -249,6 +311,7 @@ class AndroidSourcePrivateSettingsStore(context: Context) : SourcePrivateSetting
         const val TAG_BITS = 128
         const val NONCE_BYTES = 12
         const val MAX_SOURCE_DATA_BYTES = 256 * 1024
+        const val MAX_COOKIE_JAR_BYTES = 64 * 1024
         val SETTING_KEY = Regex("^[A-Za-z0-9_.-]{1,80}$")
         val SENSITIVE_KEY = Regex("password|passwd|pwd", RegexOption.IGNORE_CASE)
     }

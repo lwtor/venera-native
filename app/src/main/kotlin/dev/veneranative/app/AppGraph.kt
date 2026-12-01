@@ -74,10 +74,10 @@ import dev.veneranative.data.update.SelfUpdateService
 import dev.veneranative.data.update.UpdateEnvironment
 import dev.veneranative.data.local.LocalComicRepository
 import dev.veneranative.data.source.DefaultSourceRepository
+import dev.veneranative.data.source.SourceLoginOutcome
 import dev.veneranative.data.source.AndroidSourceScriptFetcher
 import dev.veneranative.data.source.HttpSourceCatalogRepository
 import dev.veneranative.data.source.SourcePackageStore
-import dev.veneranative.data.source.AndroidSourcePrivateSettingsStore
 import dev.veneranative.feature.details.DetailsRoute
 import dev.veneranative.feature.explore.ExploreRoute
 import dev.veneranative.feature.home.HomeRoute
@@ -162,7 +162,7 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
     private val comicSourceNamesState = kotlinx.coroutines.flow.MutableStateFlow<Map<String, String>>(emptyMap())
     val comicSourceNames: kotlinx.coroutines.flow.StateFlow<Map<String, String>> = comicSourceNamesState
     private val sourcePackageStore = SourcePackageStore(File(getApplication<android.app.Application>().filesDir, "sources"))
-    private val sourcePrivateSettings = AndroidSourcePrivateSettingsStore(getApplication())
+    private val sourcePrivateSettings = host.sourcePrivateSettings
     private fun refreshComicSourceNames() {
         comicSourceNamesState.value = sourcePackageStore.list().associate { it.sourceId.value to it.name }
     }
@@ -222,6 +222,13 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
     }
     private val sourcePageProvider: PageProvider = SourcePageProvider(
         catalog, pageImageSizer, prefetchScope = scope,
+        relogin = { sourceId ->
+            when (sourceRepository.relogin(sourceId)) {
+                SourceLoginOutcome.Success,
+                SourceLoginOutcome.SuccessCredentialsNotSaved -> true
+                else -> false
+            }
+        },
     )
     private val sourceChapterListCache =
         java.util.concurrent.ConcurrentHashMap<ComicKey, Pair<Long, List<dev.veneranative.core.model.Chapter>>>()

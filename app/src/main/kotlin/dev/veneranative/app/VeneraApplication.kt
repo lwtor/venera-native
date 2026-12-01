@@ -12,6 +12,7 @@ import dev.veneranative.core.network.AppHttpClientFactory
 import dev.veneranative.data.download.ComicImagePipelinePageSource
 import dev.veneranative.data.download.DownloadEnvironment
 import dev.veneranative.data.download.DownloadLimits
+import dev.veneranative.data.source.AndroidSourcePrivateSettingsStore
 import dev.veneranative.source.network.PerSourceCookieJarRegistry
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +31,13 @@ import okhttp3.OkHttpClient
  */
 class VeneraApplication : Application() {
 
-    val cookieJars: PerSourceCookieJarRegistry = PerSourceCookieJarRegistry()
+    val sourcePrivateSettings: AndroidSourcePrivateSettingsStore by lazy { AndroidSourcePrivateSettingsStore(this) }
+
+    // Lazily created: the store needs an attached Context, which is only guaranteed after
+    // `attachBaseContext`, not while this Application's property initializers run.
+    val cookieJars: PerSourceCookieJarRegistry by lazy {
+        PerSourceCookieJarRegistry(EncryptedSourceCookieStore(sourcePrivateSettings))
+    }
 
     val networkProxySelector: ProxySelector by lazy { androidDefaultProxySelector(this) }
 
@@ -41,7 +48,7 @@ class VeneraApplication : Application() {
         )
     }
 
-    val authProvider: SourceCookieImageAuth = SourceCookieImageAuth(cookieJars)
+    val authProvider: SourceCookieImageAuth by lazy { SourceCookieImageAuth(cookieJars) }
 
     private val debugJmReaderLog: LocalJmReaderLog? by lazy {
         if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {

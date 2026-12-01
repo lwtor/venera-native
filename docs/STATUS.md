@@ -2,6 +2,29 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-41 zero搬运网重启后要求登录与阅读时自动重新登录（DONE）
+
+- 用户反馈：zero搬运网漫画源每次重启应用后进入阅读都提示登录，在漫画源设置点「重新登录」后恢复；要求确认真实原因，并增加阅读时兜底：若返回需要登录且已有保存的登录信息，自动登录后重试。
+- 根因：确认是应用处理问题，不是站点要求每次重新登录。zero 的 Discuz 登录只把会话放在 HTTP Cookie 中，脚本 `saveData` 不含 token；上游 Venera 将 Cookie 持久化到 SQLite，而本应用 `PerSourceCookieJarRegistry` 仅使用进程内 `InMemoryCookieJar`，重启即丢失会话，`loadEp` 因此按未登录处理。另发现脚本退出登录调用的 `Network.deleteCookies` 未在 Host API 白名单中，退出后 Cookie 也不会清除。
+- 修复：
+  - `:source:network` 新增 `SourceCookieStore` 与写穿式 `PersistentCookieJar`：首次使用时读取快照，`Set-Cookie` 后保存，过滤过期持久 Cookie，保留会话 Cookie；`clear` 同时清除快照并禁用旧 jar，避免在途响应复活已卸载来源的会话。
+  - `:data:source` 的 `SourcePrivateSettingsStore` 新增独立的 `_cookies` 记录，使用既有 Android Keystore AES-GCM 与 `cookies` AAD，上限 64 KiB；卸载/停用/探测清理时一并删除。`:app` 以 `EncryptedSourceCookieStore` 适配。
+  - Host API 新增 `http.setCookies`、`http.deleteCookies`（HTTPS、最多 64 个 Cookie），JS 层补 `Network.setCookies` / `Network.deleteCookies`，恢复上游退出登录契约。
+  - 阅读兜底：`SourcePageProvider` 仅对 `ScriptExecution` 中的登录提示（中英文标记）触发一次 `SourceRepository.relogin` 并重试一次页面请求；无保存凭据、非登录失败或重试仍失败时保留原错误；同来源 30 秒冷却避免重复登录。
+- 验证：
+  - `sh gradlew :source:network:compileDebugKotlin :source:engine:compileDebugKotlin :data:source:compileDebugKotlin :data:comic:compileDebugKotlin :source:network:compileDebugUnitTestKotlin :data:comic:compileDebugUnitTestKotlin --console=plain` — BUILD SUCCESSFUL。
+  - `sh gradlew :source:network:testDebugUnitTest --tests '*PerSourceCookieJarRegistryTest' --tests '*SourceNetworkHostApiTest' :data:comic:testDebugUnitTest --tests '*SourcePageProviderTest' --console=plain` — BUILD SUCCESSFUL；Cookie 10 项、Host API 6 项、阅读器 17 项，0 失败。新增覆盖重启恢复、会话 Cookie、过期过滤、清除、按 URL 删除、Host 设置/删除，以及自动登录重试、无凭据不重试、非登录失败不登录、重试不循环与冷却。
+  - `sh gradlew :app:assembleDebug --console=plain` — BUILD SUCCESSFUL。
+  - `sh gradlew --no-configuration-cache :app:assembleRelease --console=plain` — BUILD SUCCESSFUL，含 Release Lint Vital 与 `:app:verifyReleaseApk`。
+  - `apksigner verify --print-certs` 的 SHA-256 与 `signing/release-cert.sha256` 一致；`aapt dump badging` 确认 `dev.veneranative`、2.13.2 / 2013002。
+  - `git diff --check` — PASS。
+- 已知限制/风险：
+  - 登录提示只能按脚本抛出的文案识别；未覆盖的措辞不会自动恢复。自动登录仍受站点登录频率限制，失败时展示原始阅读错误。
+  - 旧版本升级后首次阅读仍需在设置中登录一次以生成 Cookie 快照；之后重启不需要。
+  - 停用来源会清除其 Cookie，重新启用需重新登录。
+  - 未在真机执行「登录 → 重启 → 直接阅读」验收，待用户验证。
+- 决策：记录于 `docs/adr/0024-source-cookie-persistence-and-reader-relogin.md`；版本升至 2.13.2（versionCode 2_013_002）。
+
 ## U-40 修正按漫画扫描在目录变更后失效与空目录无提示（DONE）
 
 - 用户反馈：2.13.0 后「按漫画查找来源」不能用了。
@@ -606,7 +629,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.12.0（versionCode 2012000），对应 U-38；2.11.1 是上一个正式发布版本。
+- 应用版本：2.13.2（versionCode 2013002），对应 U-41；2.13.1 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

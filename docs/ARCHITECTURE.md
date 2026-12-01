@@ -47,7 +47,7 @@ S4-10C2：core:image 增 ComicResourceStore 与 PersistentComicCoverStorage，�
 
 S4-10C3：data:collection 通过 CollectionRecordStore 读取独立漫画资料/分版本目录，旧字段作为排序与旧备份兼容投影；ComicCoverStorage 只依赖 core:model 纯契约，由 AppGraph 注入 core:image 实现，未新增 data:collection → core:image 依赖。App 转发生命周期，仓库维护前台检查循环（立即/15分钟、12h过期、二并发、15分钟失败退避）。成功详情更新资料并异步保留封面，失败保留旧内容；封面取得时间作为图片请求版本触发重载。备份传公开资料/时间，不传文件路径或二进制，恢复后重新检查资源。具体存储与兼容规则见 ADR-0015。
 
-来源管理：`data:source` 在安装、覆盖、启停、移除及排序成功后发布单调递增的变更版本；覆盖保留来源启停状态，来源索引记录目录地址和用户顺序（旧记录按索引现有次序兼容），`feature:sources` 仅对同目录同一来源检测版本更新。目录历史在对话框中添加或切换，页面只展示当前目录。已安装来源列表只呈现启停开关与顺序，长按卡片原地拖拽排序；账号与脚本设置、更新、移除位于独立的 `SourceSettings` 二级路由页。按漫画查找来源改为跨来源可用性扫描，位于独立全屏路由：标题相关性过滤（归一化 + 精确/包含/编辑距离/LCS/bigram）决定各源候选是否值得验证，“可用”需通过详情、章节与首图三重验证，不以搜索命中代替可用性；主标题未命中时最多重试两个本地记忆别名，强匹配后可用作者名在其他源反查译名作品。扫描逐源流式报告搜索/验证/作者阶段与失败环节，支持取消和总时限。探测包保留脚本声明 key，同时使用随机临时运行时 ID 隔离会话、Cookie 和私有状态，结束、取消或超时后卸载并清理；未安装来源的结果仍可一键添加/更新/切换。在线登录检测由 ViewModel 按 sourceId 去重，展开后台触发；密码登录凭据作为独立的来源私有记录，通过 Android Keystore AES-GCM 加密，不传入脚本设置或 saveData，卸载时清除。`data:comic` 保持仓库顺序，搜索聚合页据此排列来源结果。
+来源管理：`data:source` 在安装、覆盖、启停、移除及排序成功后发布单调递增的变更版本；覆盖保留来源启停状态，来源索引记录目录地址和用户顺序（旧记录按索引现有次序兼容），`feature:sources` 仅对同目录同一来源检测版本更新。目录历史在对话框中添加或切换，页面只展示当前目录。已安装来源列表只呈现启停开关与顺序，长按卡片原地拖拽排序；账号与脚本设置、更新、移除位于独立的 `SourceSettings` 二级路由页。按漫画查找来源改为跨来源可用性扫描，位于独立全屏路由：标题相关性过滤（归一化 + 精确/包含/编辑距离/LCS/bigram）决定各源候选是否值得验证，“可用”需通过详情、章节与首图三重验证，不以搜索命中代替可用性；主标题未命中时最多重试两个本地记忆别名，强匹配后可用作者名在其他源反查译名作品。扫描逐源流式报告搜索/验证/作者阶段与失败环节，支持取消和总时限。探测包保留脚本声明 key，同时使用随机临时运行时 ID 隔离会话、Cookie 和私有状态，结束、取消或超时后卸载并清理；未安装来源的结果仍可一键添加/更新/切换。在线登录检测由 ViewModel 按 sourceId 去重，展开后台触发；密码登录凭据作为独立的来源私有记录，通过 Android Keystore AES-GCM 加密，不传入脚本设置或 saveData，卸载时清除。每来源 Cookie 由 `:app` 适配同一加密存储，进程重启后恢复；退出登录、停用或卸载时清除。阅读器在页面请求返回脚本声明的「需要登录」且已有保存凭据时，自动重新登录并仅重试一次该请求。`data:comic` 保持仓库顺序，搜索聚合页据此排列来源结果。
 
 ## 3. 当前模块
 
@@ -57,7 +57,7 @@ S4-10C3：data:collection 通过 CollectionRecordStore 读取独立漫画资料/
 | `:core:model` | 稳定领域 ID 与跨层模型（包括远端/本地 `ChapterRef`） | 尽量只依赖 Kotlin |
 | `:core:archive` | ZIP/CBZ、7z/CB7 只读访问接口与 Commons Compress 适配 | Commons Compress、XZ、Android Framework |
 | `:core:backup` | 与存储无关、带格式版本的选择性数据快照 DTO；压缩并使用用户密码加密/解密备份包 | kotlinx.serialization JSON、Java Cryptography |
-| `:data:source` | 上游来源目录的获取与解析、来源包远程/本地安装与安全覆盖更新、启停与卸载；协调磁盘存储与运行时加载 | `:core:model`、`:core:network`、`:source:api` |
+| `:data:source` | 上游来源目录的获取与解析、来源包远程/本地安装与安全覆盖更新、启停与卸载；来源私有设置、`saveData`、登录凭据与 Cookie 快照的 Keystore 加密持久化；协调磁盘存储与运行时加载 | `:core:model`、`:core:network`、`:source:api` |
 | `:core:network` | OkHttp 客户端基线、Dispatcher 与通用网络错误 | OkHttp |
 | `:core:image` | 漫画图片管线：`ComicImageRequest` 与稳定缓存键、自建 Fetcher（走 `:core:network` 的共享 OkHttp）、Coil 磁盘缓存、图片头部尺寸解析、封面渲染的 `ComicImage`，以及从 `:feature:reader` 迁来的页面解码与分块 | `:core:model`、`:core:network`、Coil 3.6.3、Compose |
 | `:core:navigation` | 路由契约：`AppRoute` 与它的字符串编码（供 `rememberSaveable` 使用），不含导航库 | `:core:model` |
@@ -84,7 +84,7 @@ S4-10C3：data:collection 通过 CollectionRecordStore 读取独立漫画资料/
 | `:source:api` | Runtime、包、调用和结果契约，Feature/Data 使用的 `SourceCore` 五个能力契约，以及上游协议的编解码（`protocol` 包） | `:core:model`、kotlinx.serialization JSON（仅树 API，不用编译器插件） |
 | `:source:core` | `SourceCore` 的引擎实现：读取源声明的能力，把类型化操作映射成上游调用并解析响应。它只依赖 Runtime 契约，因此换引擎不影响它 | `:source:api`、kotlinx.serialization JSON |
 | `:source:engine` | QuickJS 主运行时、受控 Host binding，以及待移除的 AndroidX JavaScriptEngine 兼容实现 | `:source:api`、受控 Host API |
-| `:source:network` | 动态来源 HTTP、每来源 Cookie 与并发策略；仅爱看漫站点使用 Google DNS-over-HTTPS 回退 | `:source:api`、`:core:network`、`:core:model`、OkHttp DNS-over-HTTPS |
+| `:source:network` | 动态来源 HTTP、每来源 Cookie（可由注入的存储加密持久化）与并发策略；仅爱看漫站点使用 Google DNS-over-HTTPS 回退 | `:source:api`、`:core:network`、`:core:model`、OkHttp DNS-over-HTTPS |
 
 表中“职责”是边界，不表示所有规划能力均已完成；当前状态见 `docs/STATUS.md`。
 

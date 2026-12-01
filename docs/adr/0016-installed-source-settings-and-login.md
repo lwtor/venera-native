@@ -22,7 +22,7 @@ The upstream source contract lets each script declare settings controls and opti
 
 - Installed sources can supply their own controls and account behavior without per-source native UI.
 - A settings change reloads the source runtime so the next call observes the new values; its encrypted `saveData` snapshot is restored, unless the source itself changes or clears it.
-- Password login is available only when the source declares the method. Browser/WebView login, cookie import, and durable sessions remain future work.
+- Password login is available only when the source declares the method. Browser/WebView login and cookie import remain future work. Cookie-based sessions are now durable per source; see ADR-0024.
 - The encrypted settings/session store depends on the device's Android Keystore key and is not portable across backup/restore or devices.
 - If source data contains a password under a field whose name does not identify it as a password, it cannot be reliably distinguished from a session token; the host filters common password field names and never stores login arguments directly.
 

@@ -43,6 +43,62 @@ class SourceNetworkHostApiTest {
     }
 
     @Test
+    fun `host can set and delete cookies while staying inside one source`() = runTest {
+        val registry = PerSourceCookieJarRegistry()
+        val executor = SourceNetworkExecutor(cookieJars = registry)
+        val api = SourceNetworkHostApi(executor)
+        val source = SourceId("source-a")
+        val other = SourceId("source-b")
+        val url = "https://example.com/"
+
+        val set = api.invoke(
+            SourceHostRequest(
+                source,
+                "call-set",
+                "request-set",
+                SourceNetworkHostApi.COOKIE_SET_METHOD,
+                """{"url":"$url","cookies":[{"name":"session","value":"one","domain":"example.com"}]}""",
+            ),
+        )
+        val deleted = api.invoke(
+            SourceHostRequest(
+                source,
+                "call-delete",
+                "request-delete",
+                SourceNetworkHostApi.COOKIE_DELETE_METHOD,
+                """{"url":"$url"}""",
+            ),
+        )
+
+        assertTrue(set is SourceHostResult.Success)
+        assertTrue(deleted is SourceHostResult.Success)
+        assertTrue(api.isMethodAllowed(SourceNetworkHostApi.COOKIE_SET_METHOD))
+        assertTrue(api.isMethodAllowed(SourceNetworkHostApi.COOKIE_DELETE_METHOD))
+        assertTrue(executor.cookiesForRequest(source, url).isEmpty())
+        assertTrue(executor.cookiesForRequest(other, url).isEmpty())
+    }
+
+    @Test
+    fun `set cookies is observable before it is deleted`() = runTest {
+        val executor = SourceNetworkExecutor()
+        val api = SourceNetworkHostApi(executor)
+        val source = SourceId("source-a")
+        val url = "https://example.com/"
+
+        api.invoke(
+            SourceHostRequest(
+                source,
+                "call-set",
+                "request-set",
+                SourceNetworkHostApi.COOKIE_SET_METHOD,
+                """{"url":"$url","cookies":[{"name":"session","value":"one","domain":"example.com"}]}""",
+            ),
+        )
+
+        assertEquals(listOf("one"), executor.cookiesForRequest(source, url).map { it.value })
+    }
+
+    @Test
     fun `timer sleep is allow listed and waits for the requested bounded duration`() = runTest {
         var requestedDelay = -1L
         val api = SourceNetworkHostApi(

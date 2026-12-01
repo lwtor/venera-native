@@ -276,6 +276,133 @@ class SourcePageProviderTest {
     }
 
     @Test
+    fun `a login-required page failure logs in with saved credentials and retries`() = runTest {
+        val references = listOf(SourcePage(index = 0, imageRef = "https://img/0"))
+        var attempts = 0
+        var relogins = 0
+        val catalog = object : ComicCatalog by FakeCatalog(pages = references) {
+            override suspend fun pages(chapterKey: ChapterKey): SourceOutcome<List<SourcePage>> {
+                attempts++
+                return if (attempts == 1) {
+                    SourceOutcome.Failure(SourceRuntimeError.ScriptExecution(LOGIN_REQUIRED_MESSAGE))
+                } else {
+                    SourceOutcome.Success(references)
+                }
+            }
+        }
+        val provider = SourcePageProvider(
+            catalog,
+            FixedSizer(),
+            relogin = {
+                relogins++
+                true
+            },
+        )
+
+        val content = provider.loadChapter(chapter)
+
+        assertEquals(references.single().imageRef, content.pages.single().imageRef)
+        assertEquals(2, attempts)
+        assertEquals(1, relogins)
+    }
+
+    @Test
+    fun `a login-required failure without saved credentials stays a failure`() = runTest {
+        var relogins = 0
+        val provider = SourcePageProvider(
+            FakeCatalog(error = SourceRuntimeError.ScriptExecution(LOGIN_REQUIRED_MESSAGE)),
+            FixedSizer(),
+            relogin = {
+                relogins++
+                false
+            },
+        )
+
+        val thrown = runCatching { provider.loadChapter(chapter) }.exceptionOrNull()
+
+        assertTrue(thrown is SourceLoadException)
+        assertEquals(LOGIN_REQUIRED_MESSAGE, (thrown as SourceLoadException).error.message)
+        assertEquals(1, relogins)
+    }
+
+    @Test
+    fun `a non-login source failure does not attempt a login`() = runTest {
+        var relogins = 0
+        val provider = SourcePageProvider(
+            FakeCatalog(error = SourceRuntimeError.Busy()),
+            FixedSizer(),
+            relogin = {
+                relogins++
+                true
+            },
+        )
+
+        assertTrue(runCatching { provider.loadChapter(chapter) }.exceptionOrNull() is SourceLoadException)
+
+        assertEquals(0, relogins)
+    }
+
+    @Test
+    fun `a retry that still requires login does not loop`() = runTest {
+        var attempts = 0
+        var relogins = 0
+        val catalog = object : ComicCatalog by FakeCatalog() {
+            override suspend fun pages(chapterKey: ChapterKey): SourceOutcome<List<SourcePage>> {
+                attempts++
+                return SourceOutcome.Failure(SourceRuntimeError.ScriptExecution(LOGIN_REQUIRED_MESSAGE))
+            }
+        }
+        val provider = SourcePageProvider(
+            catalog,
+            FixedSizer(),
+            relogin = {
+                relogins++
+                true
+            },
+        )
+
+        assertTrue(runCatching { provider.loadChapter(chapter) }.exceptionOrNull() is SourceLoadException)
+
+        assertEquals(2, attempts)
+        assertEquals(1, relogins)
+    }
+
+    @Test
+    fun `repeated login-required loads do not re-login inside the cooldown`() = runTest {
+        var now = 1_000L
+        var attempts = 0
+        var relogins = 0
+        val catalog = object : ComicCatalog by FakeCatalog() {
+            override suspend fun pages(chapterKey: ChapterKey): SourceOutcome<List<SourcePage>> {
+                attempts++
+                return SourceOutcome.Failure(SourceRuntimeError.ScriptExecution(LOGIN_REQUIRED_MESSAGE))
+            }
+        }
+        val provider = SourcePageProvider(
+            catalog,
+            FixedSizer(),
+            relogin = {
+                relogins++
+                true
+            },
+            reloginCooldownMillis = 30_000L,
+            clock = { now },
+        )
+
+        runCatching { provider.loadChapter(chapter) }
+        now += 1_000L
+        runCatching { provider.loadChapter(chapter) }
+        assertEquals(1, relogins)
+        assertEquals(3, attempts)
+
+        now += 30_000L
+        runCatching { provider.loadChapter(chapter) }
+
+        assertEquals(2, relogins)
+        assertEquals(5, attempts)
+    }
+
+    @Test
     fun `failed directory keeps the pages readable and a later load recovers the neighbours`() = runTest {
         val next = Chapter(chapter.copy(remoteId = RemoteChapterId("chapter-2")), "Chapter 2", 1)
         var detailAttempts = 0
@@ -365,5 +492,7 @@ class SourcePageProviderTest {
     }
 
 }
+
+private const val LOGIN_REQUIRED_MESSAGE = "该章节需要登录后阅读，请在漫画源设置中登录账号"
 
 private fun Chapter.readerRef(): ChapterRef.Remote = ChapterRef.Remote(key, group)

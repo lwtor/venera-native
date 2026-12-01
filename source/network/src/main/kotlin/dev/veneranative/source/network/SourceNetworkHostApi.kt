@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -17,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import okhttp3.Cookie
 
 class SourceNetworkHostApi(
     private val executor: SourceNetworkExecutor,
@@ -33,6 +35,8 @@ class SourceNetworkHostApi(
             TIMER_SLEEP_METHOD -> return sleep(request)
             TIMER_CANCEL_METHOD -> return cancelTimer(request)
             COOKIE_GET_METHOD -> return getCookies(request)
+            COOKIE_SET_METHOD -> return setCookies(request)
+            COOKIE_DELETE_METHOD -> return deleteCookies(request)
         }
         if (!isMethodAllowed(request.method)) {
             return request.failure(
@@ -78,6 +82,46 @@ class SourceNetworkHostApi(
             }
         }).toString()
         return SourceHostResult.Success(request.requestId, encoded)
+    }
+
+    private fun setCookies(request: SourceHostRequest): SourceHostResult {
+        if (request.payloadJson.length > MAX_REQUEST_PAYLOAD_CHARS) return request.invalidRequest()
+        val payload = runCatching {
+            json.parseToJsonElement(request.payloadJson).jsonObject
+        }.getOrNull() ?: return request.invalidRequest()
+        val url = runCatching { payload.requiredString("url") }.getOrNull()
+            ?: return request.invalidRequest()
+        if (!url.startsWith("https://", ignoreCase = true)) return request.invalidRequest()
+        val entries = runCatching {
+            payload["cookies"]?.jsonArray?.also {
+                require(it.size <= MAX_SET_COOKIE_COUNT) { "Too many cookies." }
+            }
+        }.getOrNull() ?: return request.invalidRequest()
+        val cookies = runCatching {
+            entries.map { element ->
+                val cookie = element.jsonObject
+                val name = cookie.requiredString("name")
+                val value = cookie["value"]?.jsonPrimitive?.content ?: ""
+                val domain = cookie.requiredString("domain").removePrefix(".")
+                Cookie.Builder()
+                    .name(name)
+                    .value(value)
+                    .domain(domain)
+                    .path("/")
+                    .build()
+            }
+        }.getOrElse { return request.invalidRequest() }
+        executor.setCookies(request.sourceId, url, cookies)
+        return SourceHostResult.Success(request.requestId, "{}")
+    }
+
+    private fun deleteCookies(request: SourceHostRequest): SourceHostResult {
+        val url = runCatching {
+            json.parseToJsonElement(request.payloadJson).jsonObject.requiredString("url")
+        }.getOrNull() ?: return request.invalidRequest()
+        if (!url.startsWith("https://", ignoreCase = true)) return request.invalidRequest()
+        executor.deleteCookies(request.sourceId, url)
+        return SourceHostResult.Success(request.requestId, "{}")
     }
 
     private suspend fun sleep(request: SourceHostRequest): SourceHostResult {
@@ -218,11 +262,21 @@ class SourceNetworkHostApi(
     companion object {
         const val HTTP_REQUEST_METHOD = "http.request"
         const val COOKIE_GET_METHOD = "http.getCookies"
+        const val COOKIE_SET_METHOD = "http.setCookies"
+        const val COOKIE_DELETE_METHOD = "http.deleteCookies"
         const val TIMER_SLEEP_METHOD = "timer.sleep"
         const val TIMER_CANCEL_METHOD = "timer.cancel"
         private const val MAX_REQUEST_PAYLOAD_CHARS = 262_144
+        private const val MAX_SET_COOKIE_COUNT = 64
         const val MAX_TIMER_DELAY_MILLIS = 120_000L
         private const val MAX_ACTIVE_TIMERS_PER_INVOCATION = 8
-        private val ALLOWED_METHODS = setOf(HTTP_REQUEST_METHOD, COOKIE_GET_METHOD, TIMER_SLEEP_METHOD, TIMER_CANCEL_METHOD)
+        private val ALLOWED_METHODS = setOf(
+            HTTP_REQUEST_METHOD,
+            COOKIE_GET_METHOD,
+            COOKIE_SET_METHOD,
+            COOKIE_DELETE_METHOD,
+            TIMER_SLEEP_METHOD,
+            TIMER_CANCEL_METHOD,
+        )
     }
 }
