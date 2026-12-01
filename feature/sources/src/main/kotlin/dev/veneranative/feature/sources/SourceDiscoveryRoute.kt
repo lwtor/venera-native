@@ -27,18 +27,20 @@ fun SourceDiscoveryRoute(
     val viewModel: SourcesViewModel = viewModel(key = "source-discovery") {
         SourcesViewModel(repository, catalogRepository, screenPreferences)
     }
+    val state by viewModel.state.collectAsStateWithLifecycle()
     LaunchedEffect(screenPreferences) { screenPreferences?.let(viewModel::attachScreenPreferences) }
-    // An install/toggle may have happened on another route while this instance stayed alive.
-    LaunchedEffect(Unit) { viewModel.onAction(SourcesAction.RefreshInstalled) }
-    LaunchedEffect(catalogLocation) {
-        if (!catalogLocation.isNullOrBlank() &&
-            catalogLocation.trim() != viewModel.state.value.catalogLocation.trim()
-        ) {
-            viewModel.onAction(SourcesAction.CatalogLocationChanged(catalogLocation))
-            viewModel.onAction(SourcesAction.RefreshCatalog)
+    // Another route may have installed, toggled or added a catalog while this instance stayed alive.
+    LaunchedEffect(Unit) {
+        viewModel.onAction(SourcesAction.RefreshInstalled)
+        viewModel.onAction(SourcesAction.SyncCatalog)
+    }
+    // Wait for the saved list before seeding: adding earlier would override the catalogs it holds.
+    // A catalog already present is just refreshed by the action.
+    LaunchedEffect(catalogLocation, state.catalogListLoaded) {
+        if (state.catalogListLoaded && !catalogLocation.isNullOrBlank()) {
+            viewModel.onAction(SourcesAction.AddCatalog(catalogLocation))
         }
     }
-    val state by viewModel.state.collectAsStateWithLifecycle()
 
     SourceDiscoveryScreen(
         state = state,

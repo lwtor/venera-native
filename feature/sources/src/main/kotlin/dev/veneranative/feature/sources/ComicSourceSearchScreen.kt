@@ -103,7 +103,7 @@ private fun ComicScanFormScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                "搜索当前目录和已安装来源，并验证章节与首张图片；找到但首图打不开的来源会单独标出。",
+                "搜索已添加目录和已安装来源，并验证章节与首张图片；找到但首图打不开的来源会单独标出。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -145,7 +145,7 @@ private fun ComicScanFormScreen(
                 }
             } else if (state.catalogStatus == CatalogStatus.Failed) {
                 Text(
-                    "漫画源目录读取失败，请返回目录页刷新后重试。",
+                    "来源目录读取失败，请返回发现来源页刷新后重试。",
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
                 )

@@ -134,9 +134,14 @@ class SourcesScreenTest {
                     state = SourcesUiState(
                         status = SourcesStatus.Ready,
                         sources = listOf(installed),
-                        catalogStatus = CatalogStatus.Ready,
-                        catalogLocation = catalog,
-                        catalogEntries = listOf(entry),
+                        catalogs = listOf(
+                            SourceCatalogUiState(
+                                location = catalog,
+                                status = CatalogStatus.Ready,
+                                entries = listOf(entry),
+                            ),
+                        ),
+                        catalogListLoaded = true,
                     ),
                     onAction = { actions += it },
                     onBack = {},
@@ -166,9 +171,14 @@ class SourcesScreenTest {
                     state = SourcesUiState(
                         status = SourcesStatus.Ready,
                         sources = listOf(a, b),
-                        catalogStatus = CatalogStatus.Ready,
-                        catalogLocation = catalog,
-                        catalogEntries = entries,
+                        catalogs = listOf(
+                            SourceCatalogUiState(
+                                location = catalog,
+                                status = CatalogStatus.Ready,
+                                entries = entries,
+                            ),
+                        ),
+                        catalogListLoaded = true,
                     ),
                     onAction = { actions += it },
                     onBack = {},

@@ -74,6 +74,7 @@ import dev.veneranative.core.model.InstalledSource
 import dev.veneranative.core.model.SourceId
 import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.data.source.SourceLoginCheckOutcome
+import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
 import kotlin.math.abs
 
 /** Top speed, in pixels per frame, of the list's edge auto-scroll during a long-press drag. */
@@ -568,7 +569,7 @@ private fun SourceSummary(
                     text = if (state.updatingAll) {
                         "正在更新来源…"
                     } else {
-                        "当前目录有 $updates 个来源可更新"
+                        "已添加目录中有 $updates 个来源可更新"
                     },
                     action = if (state.updatingAll) null else if (updates == 1) "更新" else "全部更新",
                     onAction = onUpdateAll,
@@ -1070,6 +1071,7 @@ internal fun sourceIdsAfterDrag(
 @Preview(showBackground = true)
 @Composable
 private fun SourcesScreenPreview() {
+    val catalog = defaultVeneraSourceCatalogUrl()
     VeneraNativeTheme {
         SourcesScreen(
             state = SourcesUiState(
@@ -1079,10 +1081,23 @@ private fun SourcesScreenPreview() {
                     InstalledSource(SourceId("copy"), "拷貝漫畫", "1.8.0", true, "content://copy/source.js"),
                     InstalledSource(SourceId("off"), "Copy Manga", "2.1.0", false, "content://off/source.js"),
                 ),
-                catalogStatus = CatalogStatus.Ready,
-                catalogEntries = listOf(
-                    SourceCatalogEntry("MangaDex", "manga_dex", "2.0.0", "Public source", "https://example.com/source.js"),
+                catalogs = listOf(
+                    SourceCatalogUiState(
+                        location = catalog,
+                        status = CatalogStatus.Ready,
+                        entries = listOf(
+                            SourceCatalogEntry(
+                                "MangaDex",
+                                "manga_dex",
+                                "2.0.0",
+                                "Public source",
+                                "https://example.com/source.js",
+                                catalog,
+                            ),
+                        ),
+                    ),
                 ),
+                catalogListLoaded = true,
             ),
             onAction = {},
             onBack = {},

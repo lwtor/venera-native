@@ -21,6 +21,7 @@ import dev.veneranative.data.source.InstallOutcome
 import dev.veneranative.data.source.SourceInstallError
 import dev.veneranative.data.source.SourceRepository
 import dev.veneranative.data.source.SourceCatalogEntry
+import dev.veneranative.data.source.SourceCatalogFailure
 import dev.veneranative.data.source.SourceCatalogRepository
 import dev.veneranative.data.source.SourceCatalogResult
 import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
@@ -399,7 +400,7 @@ class SourcesViewModelTest {
     }
 
     @Test
-    fun `catalog entries load and install by their resolved script URL`() = runTest(dispatcher) {
+    fun `the default catalog loads on first launch and installs by script URL`() = runTest(dispatcher) {
         val entry = SourceCatalogEntry(
             "MangaDex", "manga_dex", "1.2.0", null, "https://cdn.example/manga_dex.js", defaultVeneraSourceCatalogUrl(),
         )
@@ -410,7 +411,8 @@ class SourcesViewModelTest {
 
         assertEquals(CatalogStatus.Ready, viewModel.state.value.catalogStatus)
         assertEquals(listOf(entry), viewModel.state.value.catalogEntries)
-        assertEquals(listOf(viewModel.state.value.catalogLocation), catalog.locations)
+        assertEquals(listOf(defaultVeneraSourceCatalogUrl()), catalog.locations)
+        assertTrue(viewModel.state.value.catalogListLoaded)
 
         viewModel.onAction(SourcesAction.InstallCatalogEntry(entry))
         advanceUntilIdle()
@@ -488,24 +490,35 @@ class SourcesViewModelTest {
     }
 
     @Test
-    fun `update all installs every outdated source from the catalog`() = runTest(dispatcher) {
-        val catalog = defaultVeneraSourceCatalogUrl()
-        val a = source("a", name = "A", version = "1.0.0").copy(catalogLocation = catalog)
-        val b = source("b", name = "B", version = "1.0.0").copy(catalogLocation = catalog)
+    fun `update all updates outdated sources from every added catalog`() = runTest(dispatcher) {
+        val first = "https://catalog.example/first/index.json"
+        val second = "https://catalog.example/second/index.json"
+        val a = source("a", name = "A", version = "1.0.0").copy(catalogLocation = first)
+        val b = source("b", name = "B", version = "1.0.0").copy(catalogLocation = second)
         repository.sources = listOf(a, b)
-        val catalogRepo = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(
-            SourceCatalogEntry("A", "a", "2.0.0", null, "https://cdn.example/a.js", catalog),
-            SourceCatalogEntry("B", "b", "2.0.0", null, "https://cdn.example/b.js", catalog),
-        )))
         repository.outcome = InstallOutcome.Success(a.copy(version = "2.0.0"))
-        val viewModel = SourcesViewModel(repository, catalogRepo)
+        val catalogRepo = FakeSourceCatalogRepository().apply {
+            results[first] = SourceCatalogResult.Success(listOf(
+                SourceCatalogEntry("A", "a", "2.0.0", null, "https://cdn.example/a.js", first),
+            ))
+            results[second] = SourceCatalogResult.Success(listOf(
+                SourceCatalogEntry("B", "b", "2.0.0", null, "https://cdn.example/b.js", second),
+            ))
+        }
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$first","$second"]""")
+        }
+        val viewModel = SourcesViewModel(repository, catalogRepo, preferences)
         advanceUntilIdle()
         assertEquals(2, viewModel.state.value.catalogUpdateCount)
 
         viewModel.onAction(SourcesAction.UpdateAllOutdated)
         advanceUntilIdle()
 
-        assertEquals(2, repository.catalogInstallLocations.size)
+        assertEquals(
+            listOf("https://cdn.example/a.js" to first, "https://cdn.example/b.js" to second),
+            repository.catalogInstallLocations,
+        )
         assertTrue(!viewModel.state.value.installing)
         assertEquals("已更新 2 个来源。", viewModel.state.value.message)
     }
@@ -532,19 +545,26 @@ class SourcesViewModelTest {
         val secondCatalog = "https://catalog.example/second/index.json"
         val installed = source("manga_dex", name = "MangaDex", version = "1.0.0").copy(catalogLocation = firstCatalog)
         repository.sources = listOf(installed)
+        val firstCopy = SourceCatalogEntry(
+            "MangaDex", "manga_dex", "1.0.0", null, "https://cdn.example/first/manga_dex.js", firstCatalog,
+        )
         val otherCatalogCopy = SourceCatalogEntry(
             "MangaDex", "manga_dex", "3.0.0", null, "https://cdn.example/second/manga_dex.js", secondCatalog,
         )
-        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(otherCatalogCopy)))
-        val viewModel = SourcesViewModel(repository, catalog)
-        // Load the second catalog to establish it as the active directory.
-        viewModel.onAction(SourcesAction.CatalogLocationChanged(secondCatalog))
-        viewModel.onAction(SourcesAction.RefreshCatalog)
+        val catalog = FakeSourceCatalogRepository().apply {
+            results[firstCatalog] = SourceCatalogResult.Success(listOf(firstCopy))
+            results[secondCatalog] = SourceCatalogResult.Success(listOf(otherCatalogCopy))
+        }
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$firstCatalog","$secondCatalog"]""")
+        }
+        val viewModel = SourcesViewModel(repository, catalog, preferences)
         advanceUntilIdle()
 
         assertNull(viewModel.state.value.catalogUpdateFor(installed))
         assertEquals(0, viewModel.state.value.catalogUpdateCount)
         assertTrue(viewModel.state.value.isFromDifferentCatalog(otherCatalogCopy))
+        assertEquals(1, viewModel.state.value.catalogSourceGroups().size)
 
         repository.outcome = InstallOutcome.Success(source("manga_dex", name = "MangaDex", version = "3.0.0"))
         viewModel.onAction(SourcesAction.InstallCatalogEntry(otherCatalogCopy))
@@ -556,24 +576,52 @@ class SourcesViewModelTest {
     }
 
     @Test
-    fun `successfully applied catalog is restored and loaded after recreation`() = runTest(dispatcher) {
-        val preferences = FakePreferences()
-        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
-        val first = SourcesViewModel(repository, catalog, preferences)
-        advanceUntilIdle()
-        val customUrl = "https://example.com/sources/index.json"
-        first.onAction(SourcesAction.CatalogLocationChanged(customUrl))
-        first.onAction(SourcesAction.RefreshCatalog)
-        advanceUntilIdle()
+    fun `the same source in two catalogs is grouped with one entry per catalog`() {
+        val firstUrl = "https://catalog.example/first/index.json"
+        val secondUrl = "https://catalog.example/second/index.json"
+        val firstCopy = SourceCatalogEntry(
+            "MangaDex", "manga_dex", "1.0.0", "公共来源", "https://cdn.example/first.js", firstUrl,
+        )
+        val secondCopy = SourceCatalogEntry(
+            "MangaDex", "manga_dex", "2.0.0", null, "https://cdn.example/second.js", secondUrl,
+        )
+        val other = SourceCatalogEntry(
+            "Other", "other", "1.0.0", null, "https://cdn.example/other.js", secondUrl,
+        )
+        val installed = source("manga_dex", name = "MangaDex", version = "1.0.0")
+            .copy(catalogLocation = firstUrl)
+        val state = SourcesUiState(
+            status = SourcesStatus.Ready,
+            sources = listOf(installed),
+            catalogs = listOf(
+                SourceCatalogUiState(
+                    location = firstUrl,
+                    status = CatalogStatus.Ready,
+                    entries = listOf(firstCopy),
+                ),
+                SourceCatalogUiState(
+                    location = secondUrl,
+                    status = CatalogStatus.Ready,
+                    entries = listOf(secondCopy, other),
+                ),
+            ),
+            catalogListLoaded = true,
+        )
 
-        val restored = SourcesViewModel(repository, catalog, preferences)
-        advanceUntilIdle()
-        assertEquals(customUrl, restored.state.value.catalogLocation)
-        assertEquals(customUrl, catalog.locations.last())
+        val groups = state.catalogSourceGroups()
+
+        assertEquals(listOf("manga_dex", "other"), groups.map { it.identity })
+        assertEquals(listOf(firstCopy, secondCopy), groups.first().entries)
+        assertEquals("MangaDex", groups.first().name)
+        assertEquals(listOf(secondCopy), state.catalogSourceGroups(secondUrl).first().entries)
+        assertEquals(CatalogEntryAvailability.Installed, state.catalogEntryAvailability(firstCopy))
+        assertEquals(CatalogEntryAvailability.OtherCatalog, state.catalogEntryAvailability(secondCopy))
+        assertEquals(CatalogEntryAvailability.NotInstalled, state.catalogEntryAvailability(other))
+        assertNull(state.catalogUpdateFor(installed))
     }
 
     @Test
-    fun `successful catalog locations are kept in most recently used history`() = runTest(dispatcher) {
+    fun `added catalogs are restored and all load after recreation`() = runTest(dispatcher) {
         val preferences = FakePreferences()
         val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
         val model = SourcesViewModel(repository, catalog, preferences)
@@ -581,110 +629,190 @@ class SourcesViewModelTest {
         val firstUrl = "https://example.com/first/index.json"
         val secondUrl = "https://example.com/second/index.json"
 
-        model.onAction(SourcesAction.CatalogLocationChanged(firstUrl))
-        model.onAction(SourcesAction.RefreshCatalog)
+        model.onAction(SourcesAction.AddCatalog(firstUrl))
         advanceUntilIdle()
-        model.onAction(SourcesAction.CatalogLocationChanged(secondUrl))
-        model.onAction(SourcesAction.RefreshCatalog)
+        model.onAction(SourcesAction.AddCatalog(secondUrl))
         advanceUntilIdle()
 
-        assertEquals(listOf(secondUrl, firstUrl), model.state.value.catalogHistory.take(2))
+        assertEquals(
+            listOf(secondUrl, firstUrl, defaultVeneraSourceCatalogUrl()),
+            model.state.value.catalogs.map { it.location },
+        )
         assertTrue(preferences.get("sources.catalog.history").orEmpty().contains(secondUrl))
 
         val restored = SourcesViewModel(repository, catalog, preferences)
         advanceUntilIdle()
-        assertEquals(model.state.value.catalogHistory, restored.state.value.catalogHistory)
+
+        assertEquals(
+            model.state.value.catalogs.map { it.location },
+            restored.state.value.catalogs.map { it.location },
+        )
+        assertTrue(catalog.locations.containsAll(listOf(secondUrl, firstUrl)))
+        assertEquals(CatalogStatus.Ready, restored.state.value.catalogStatus)
     }
 
     @Test
-    fun `selecting a catalog history item immediately loads it and moves it to the top`() = runTest(dispatcher) {
+    fun `a single saved catalog location is migrated as the first catalog`() = runTest(dispatcher) {
+        val legacyUrl = "https://example.com/legacy/index.json"
+        val preferences = FakePreferences().apply { put("sources.catalog.location", legacyUrl) }
+        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
+
+        val model = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+
+        assertEquals(listOf(legacyUrl), model.state.value.catalogs.map { it.location })
+        assertEquals(listOf(legacyUrl), catalog.locations)
+        assertTrue(preferences.get("sources.catalog.history").orEmpty().contains(legacyUrl))
+    }
+
+    @Test
+    fun `removing a catalog keeps installed sources and saves the shorter list`() = runTest(dispatcher) {
+        val firstUrl = "https://example.com/first/index.json"
+        val secondUrl = "https://example.com/second/index.json"
+        val installed = source("a").copy(catalogLocation = firstUrl)
+        repository.sources = listOf(installed)
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$firstUrl","$secondUrl"]""")
+        }
+        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
+        val model = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+
+        model.onAction(SourcesAction.RemoveCatalog(firstUrl))
+        advanceUntilIdle()
+
+        assertEquals(listOf(secondUrl), model.state.value.catalogs.map { it.location })
+        assertEquals(listOf(installed), model.state.value.sources)
+        val stored = preferences.get("sources.catalog.history").orEmpty()
+        assertTrue(secondUrl in stored && firstUrl !in stored)
+        assertTrue("已移除来源目录" in model.state.value.message.orEmpty())
+    }
+
+    @Test
+    fun `removing every catalog stays empty after recreation`() = runTest(dispatcher) {
+        val url = "https://example.com/only/index.json"
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$url"]""")
+        }
+        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
+        val model = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+        assertEquals(listOf(url), catalog.locations)
+
+        model.onAction(SourcesAction.RemoveCatalog(url))
+        advanceUntilIdle()
+        assertEquals("[]", preferences.get("sources.catalog.history"))
+        val loadsAfterRemoval = catalog.locations.size
+
+        val restored = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+
+        assertTrue(restored.state.value.catalogs.isEmpty())
+        assertTrue(restored.state.value.catalogListLoaded)
+        assertEquals(loadsAfterRemoval, catalog.locations.size)
+    }
+
+    @Test
+    fun `a failed catalog refresh keeps its last entries and reports the reason`() = runTest(dispatcher) {
+        val url = "https://example.com/catalog/index.json"
+        val entries = listOf(
+            SourceCatalogEntry("A", "a", "1.0.0", null, "https://cdn.example/a.js", url),
+        )
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$url"]""")
+        }
+        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(entries))
+        val model = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+
+        catalog.result = SourceCatalogResult.Failure(SourceCatalogFailure.Network)
+        model.onAction(SourcesAction.RefreshCatalogLocation(url))
+        advanceUntilIdle()
+
+        val state = model.state.value
+        val single = state.catalogs.single()
+        assertEquals(CatalogStatus.Failed, single.status)
+        assertEquals(SourceCatalogFailure.Network, single.failure)
+        assertEquals(entries, single.entries)
+        assertEquals(entries, state.catalogEntries)
+    }
+
+    @Test
+    fun `adding an invalid or duplicate catalog leaves the list usable`() = runTest(dispatcher) {
         val preferences = FakePreferences()
         val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
         val model = SourcesViewModel(repository, catalog, preferences)
         advanceUntilIdle()
+        val before = model.state.value.catalogs.map { it.location }
+
+        model.onAction(SourcesAction.AddCatalog("http://example.com/index.json"))
+        advanceUntilIdle()
+        assertEquals(before, model.state.value.catalogs.map { it.location })
+        assertTrue("https://" in model.state.value.message.orEmpty())
+
+        model.onAction(SourcesAction.AddCatalog(defaultVeneraSourceCatalogUrl()))
+        advanceUntilIdle()
+        assertEquals(before, model.state.value.catalogs.map { it.location })
+        assertEquals(2, catalog.locations.count { it == defaultVeneraSourceCatalogUrl() })
+    }
+
+    @Test
+    fun `returning home picks up a catalog added on another route`() = runTest(dispatcher) {
         val firstUrl = "https://example.com/first/index.json"
         val secondUrl = "https://example.com/second/index.json"
-        model.onAction(SourcesAction.CatalogLocationChanged(firstUrl))
-        model.onAction(SourcesAction.RefreshCatalog)
-        advanceUntilIdle()
-        model.onAction(SourcesAction.CatalogLocationChanged(secondUrl))
-        model.onAction(SourcesAction.RefreshCatalog)
-        advanceUntilIdle()
-
-        model.onAction(SourcesAction.SelectCatalogLocation(firstUrl))
-        advanceUntilIdle()
-
-        assertEquals(firstUrl, catalog.locations.last())
-        assertEquals(firstUrl, model.state.value.catalogHistory.first())
-        assertEquals(CatalogStatus.Ready, model.state.value.catalogStatus)
-    }
-
-    @Test
-    fun `failed catalog change does not replace last successful address`() = runTest(dispatcher) {
-        val preferences = FakePreferences()
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$firstUrl"]""")
+        }
         val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
-        val first = SourcesViewModel(repository, catalog, preferences)
-        advanceUntilIdle()
-        val customUrl = "https://example.com/good/index.json"
-        first.onAction(SourcesAction.CatalogLocationChanged(customUrl))
-        first.onAction(SourcesAction.RefreshCatalog)
-        advanceUntilIdle()
-        catalog.result = SourceCatalogResult.Failure(dev.veneranative.data.source.SourceCatalogFailure.Network)
-        first.onAction(SourcesAction.CatalogLocationChanged("https://example.com/bad/index.json"))
-        first.onAction(SourcesAction.RefreshCatalog)
+        val home = SourcesViewModel(repository, catalog, preferences)
         advanceUntilIdle()
 
-        val restored = SourcesViewModel(repository, catalog, preferences)
+        preferences.put("sources.catalog.history", """["$firstUrl","$secondUrl"]""")
+        home.onAction(SourcesAction.SyncCatalog)
         advanceUntilIdle()
-        assertEquals(customUrl, restored.state.value.catalogLocation)
-        assertTrue(restored.state.value.catalogHistory.none { it.contains("bad/index.json") })
+
+        assertEquals(listOf(firstUrl, secondUrl), home.state.value.catalogs.map { it.location })
+        assertEquals(CatalogStatus.Ready, home.state.value.catalogs.last().status)
+        assertEquals(CatalogStatus.Ready, home.state.value.catalogStatus)
     }
 
     @Test
-    fun `late preferences do not overwrite an address the user is editing`() = runTest(dispatcher) {
+    fun `late preferences do not overwrite a catalog list edited in this instance`() = runTest(dispatcher) {
         val preferences = FakePreferences()
         preferences.put("sources.catalog.location", "https://example.com/saved.json")
         val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
         val model = SourcesViewModel(repository, catalog)
         advanceUntilIdle()
-        model.onAction(SourcesAction.CatalogLocationChanged("https://example.com/editing.json"))
+
+        model.onAction(SourcesAction.RemoveCatalog(defaultVeneraSourceCatalogUrl()))
+        advanceUntilIdle()
         model.attachScreenPreferences(preferences)
         advanceUntilIdle()
-        assertEquals("https://example.com/editing.json", model.state.value.catalogLocation)
+
+        assertTrue(model.state.value.catalogs.isEmpty())
+        assertEquals("[]", preferences.get("sources.catalog.history"))
     }
 
     @Test
-    fun `catalog applied before preferences are ready is saved when they attach`() = runTest(dispatcher) {
+    fun `catalogs added before preferences attach are saved when they attach`() = runTest(dispatcher) {
         val preferences = FakePreferences()
         val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
         val model = SourcesViewModel(repository, catalog)
         advanceUntilIdle()
         val customUrl = "https://example.com/new.json"
-        model.onAction(SourcesAction.CatalogLocationChanged(customUrl))
-        model.onAction(SourcesAction.RefreshCatalog)
+        model.onAction(SourcesAction.AddCatalog(customUrl))
         advanceUntilIdle()
+
         model.attachScreenPreferences(preferences)
         advanceUntilIdle()
+
+        assertTrue(customUrl in preferences.get("sources.catalog.history").orEmpty())
         val restored = SourcesViewModel(repository, catalog, preferences)
         advanceUntilIdle()
-        assertEquals(customUrl, restored.state.value.catalogLocation)
-    }
-
-    @Test
-    fun `returning home reloads a catalog switched on another route`() = runTest(dispatcher) {
-        val preferences = FakePreferences()
-        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(emptyList()))
-        val home = SourcesViewModel(repository, catalog, preferences)
-        advanceUntilIdle()
-        val switchedUrl = "https://example.com/switched/index.json"
-        preferences.put("sources.catalog.location", switchedUrl)
-
-        home.onAction(SourcesAction.SyncCatalog)
-        advanceUntilIdle()
-
-        assertEquals(switchedUrl, home.state.value.catalogLocation)
-        assertEquals(switchedUrl, catalog.locations.last())
-        assertEquals(CatalogStatus.Ready, home.state.value.catalogStatus)
+        assertEquals(
+            listOf(customUrl, defaultVeneraSourceCatalogUrl()),
+            restored.state.value.catalogs.map { it.location },
+        )
     }
 
     @Test
@@ -755,6 +883,33 @@ class SourcesViewModelTest {
         assertTrue(!model.state.value.comicSearchLoading)
         assertNull(model.state.value.comicScanPhase)
         assertEquals(ComicAvailabilityState.Cancelled, model.state.value.comicSearchRows.single().state)
+    }
+
+    @Test
+    fun `comic search requests entries from every added catalog`() = runTest(dispatcher) {
+        val firstUrl = "https://catalog.example/first/index.json"
+        val secondUrl = "https://catalog.example/second/index.json"
+        val firstEntry = SourceCatalogEntry("First", "first", "1", null, "https://cdn.example/first.js", firstUrl)
+        val secondEntry = SourceCatalogEntry("Second", "second", "1", null, "https://cdn.example/second.js", secondUrl)
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", """["$firstUrl","$secondUrl"]""")
+        }
+        val catalogRepo = FakeSourceCatalogRepository().apply {
+            results[firstUrl] = SourceCatalogResult.Success(listOf(firstEntry))
+            results[secondUrl] = SourceCatalogResult.Success(listOf(secondEntry))
+        }
+        val comicCatalog = FakeComicCatalog()
+        val model = SourcesViewModel(repository, catalogRepo, preferences, comicCatalog)
+        advanceUntilIdle()
+
+        model.onAction(SourcesAction.ComicQueryChanged("海贼王"))
+        model.onAction(SourcesAction.SearchCatalogForComic)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(firstEntry, secondEntry),
+            comicCatalog.requests.last().catalogEntries,
+        )
     }
 
     private class FakeComicCatalog : ComicCatalog {
@@ -929,12 +1084,13 @@ class SourcesViewModelTest {
     }
 
     private class FakeSourceCatalogRepository(
-        var result: SourceCatalogResult,
+        var result: SourceCatalogResult = SourceCatalogResult.Success(emptyList()),
     ) : SourceCatalogRepository {
         val locations = mutableListOf<String>()
+        val results = mutableMapOf<String, SourceCatalogResult>()
         override suspend fun load(location: String): SourceCatalogResult {
             locations += location
-            return result
+            return results[location] ?: result
         }
     }
 }

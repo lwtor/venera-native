@@ -8,9 +8,9 @@ import dev.veneranative.data.source.SourceInstallError
 import dev.veneranative.data.source.SourceLoginCheckOutcome
 import dev.veneranative.data.source.SourceRepository
 import dev.veneranative.data.source.SourceCatalogRepository
-import dev.veneranative.data.source.SourceCatalogFailure
 import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.data.source.SourceCatalogResult
+import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
 import dev.veneranative.data.settings.ScreenPreferenceRepository
 import dev.veneranative.data.comic.ComicCatalog
 import dev.veneranative.data.comic.ComicAvailabilityReport
@@ -41,7 +41,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * Owns the source list: loading, installing, enabling and removing.
@@ -60,11 +62,11 @@ class SourcesViewModel(
     private val _state = MutableStateFlow(SourcesUiState())
     val state: StateFlow<SourcesUiState> = _state.asStateFlow()
     private var screenPreferences = screenPreferences
-    private var catalogEdited = false
-    private var catalogPreferencesLoaded = false
-    private var lastAppliedLocation: String? = null
-    private var catalogHistoryLoaded = false
-    private var catalogJob: Job? = null
+    /** True once this instance added or removed a catalog, so an attaching store must not overwrite it. */
+    private var catalogListEdited = false
+    private var catalogRestoreJob: Job? = null
+    private val catalogJobs = mutableMapOf<String, Job>()
+    private val catalogLoadSemaphore = Semaphore(MAX_PARALLEL_CATALOG_LOADS)
     private var comicSearchJob: Job? = null
     private var comicAliasMemoryJob: Job? = null
     private var comicAliasesEdited = false
@@ -79,7 +81,7 @@ class SourcesViewModel(
     init {
         refresh()
         if (catalogRepository != null) {
-            if (screenPreferences != null) restoreCatalog() else refreshCatalog()
+            if (screenPreferences != null) restoreCatalogList() else useDefaultCatalog()
         }
     }
 
@@ -101,59 +103,19 @@ class SourcesViewModel(
             SourcesAction.RefreshInstalled -> refresh(showLoading = false)
 
             SourcesAction.SyncCatalog -> if (
-                catalogRepository != null && !catalogEdited && catalogPreferencesLoaded
-            ) restoreCatalog()
+                catalogRepository != null && screenPreferences != null &&
+                !catalogListEdited && _state.value.catalogListLoaded
+            ) syncCatalogList()
 
             SourcesAction.DismissMessage -> _state.update { it.copy(message = null) }
 
-            is SourcesAction.CatalogLocationChanged -> {
-                catalogEdited = true
-                catalogJob?.cancel()
-                cancelComicSearch()
-                // Keep the entries that are already loaded: switching only takes effect after the
-                // new catalog answers, so a failed switch must not leave the page empty.
-                _state.update {
-                    it.copy(
-                        catalogLocation = action.value,
-                        catalogStatus = CatalogStatus.Idle,
-                        comicQuery = "",
-                        comicAliases = "",
-                        comicAliasesEdited = false,
-                        comicAliasMemory = emptyList(),
-                        comicSearchRows = emptyList(),
-                        comicSearchPerformed = false,
-                        comicScanPhase = null,
-                        comicScanTimedOut = false,
-                        comicAuthorSearchIncomplete = false,
-                        comicScanAnchors = emptyList(),
-                    )
-                }
-            }
+            is SourcesAction.AddCatalog -> addCatalog(action.location)
 
-            is SourcesAction.SelectCatalogLocation -> {
-                catalogEdited = true
-                catalogJob?.cancel()
-                cancelComicSearch()
-                _state.update {
-                    it.copy(
-                        catalogLocation = action.value,
-                        catalogStatus = CatalogStatus.Idle,
-                        comicQuery = "",
-                        comicAliases = "",
-                        comicAliasesEdited = false,
-                        comicAliasMemory = emptyList(),
-                        comicSearchRows = emptyList(),
-                        comicSearchPerformed = false,
-                        comicScanPhase = null,
-                        comicScanTimedOut = false,
-                        comicAuthorSearchIncomplete = false,
-                        comicScanAnchors = emptyList(),
-                    )
-                }
-                refreshCatalog()
-            }
+            is SourcesAction.RemoveCatalog -> removeCatalog(action.location)
 
-            SourcesAction.RefreshCatalog -> refreshCatalog()
+            is SourcesAction.RefreshCatalogLocation -> refreshCatalog(action.location)
+
+            SourcesAction.RefreshCatalog -> refreshAllCatalogs()
 
             is SourcesAction.InstallCatalogEntry -> installCatalogEntry(action.entry)
 
@@ -237,74 +199,152 @@ class SourcesViewModel(
     fun attachScreenPreferences(preferences: ScreenPreferenceRepository) {
         if (screenPreferences === preferences) return
         screenPreferences = preferences
-        if (lastAppliedLocation != null) restoreHistoryAndPersistCurrent()
-        else if (!catalogEdited) restoreCatalog()
-    }
-
-    private fun restoreCatalog() {
-        viewModelScope.launch {
-            val (saved, history) = try {
-                val preferences = screenPreferences
-                val location = preferences?.get(CATALOG_LOCATION_KEY)?.trim()?.takeIf(String::isNotEmpty)
-                val storedHistory = preferences?.get(CATALOG_HISTORY_KEY)
-                val history = storedHistory?.let(::decodeCatalogHistory)
-                    ?: location?.let(::listOf).orEmpty()
-                location to history
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                _state.update { it.copy(message = "无法读取已保存的目录地址，已使用默认地址。") }
-                null to emptyList()
-            }
-            if (catalogEdited) return@launch
-            catalogHistoryLoaded = true
-            catalogPreferencesLoaded = true
-            catalogJob?.cancel()
-            _state.update {
-                it.copy(
-                    catalogLocation = saved ?: it.catalogLocation,
-                    catalogHistory = history,
-                    catalogStatus = CatalogStatus.Idle,
-                )
-            }
-            refreshCatalog()
+        if (catalogRepository == null) return
+        when {
+            catalogListEdited -> persistCatalogList()
+            _state.value.catalogListLoaded -> syncCatalogList()
+            else -> restoreCatalogList()
         }
     }
 
-    private fun restoreHistoryAndPersistCurrent() {
-        viewModelScope.launch {
-            val savedHistory = try {
-                val preferences = screenPreferences
-                val stored = preferences?.get(CATALOG_HISTORY_KEY)
-                stored?.let(::decodeCatalogHistory)
-                    ?: preferences?.get(CATALOG_LOCATION_KEY)?.trim()?.takeIf(String::isNotEmpty)?.let(::listOf).orEmpty()
+    /**
+     * Reads the catalogs added on any route and shows all of them at once.
+     *
+     * A missing key means the user never chose a list, so the default catalog is seeded; a stored
+     * empty array means every catalog was removed on purpose and stays empty.
+     */
+    private fun restoreCatalogList() {
+        catalogRestoreJob?.cancel()
+        catalogRestoreJob = viewModelScope.launch {
+            val stored = try {
+                readStoredCatalogList()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                emptyList()
+                _state.update { it.copy(message = "无法读取已保存的来源目录，已恢复默认目录。") }
+                null
             }
-            val merged = mergeCatalogHistory(_state.value.catalogHistory, savedHistory)
-            _state.update { it.copy(catalogHistory = merged) }
-            catalogHistoryLoaded = true
-            lastAppliedLocation?.let(::persistCatalog)
+            if (catalogListEdited) return@launch
+            applyCatalogList(stored ?: listOf(defaultVeneraSourceCatalogUrl()))
         }
     }
 
-    private fun persistCatalog(location: String) {
+    /** Picks up catalogs added or removed on another route without dropping loaded entries. */
+    private fun syncCatalogList() {
+        catalogRestoreJob = viewModelScope.launch {
+            val stored = try {
+                readStoredCatalogList()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@launch
+            } ?: return@launch
+            if (catalogListEdited) return@launch
+            if (stored == _state.value.catalogs.map { it.location }) return@launch
+            applyCatalogList(stored)
+        }
+    }
+
+    private suspend fun readStoredCatalogList(): List<String>? {
+        val preferences = screenPreferences ?: return null
+        val storedList = preferences.get(CATALOG_LIST_KEY)
+        if (storedList != null) {
+            decodeCatalogList(storedList)?.let { return it }
+        }
+        // Older builds saved a single location; treat it as the first added catalog.
+        return preferences.get(CATALOG_LOCATION_KEY)?.trim()?.takeIf(String::isNotEmpty)?.let(::listOf)
+    }
+
+    private fun useDefaultCatalog() {
+        if (_state.value.catalogListLoaded) return
+        applyCatalogList(listOf(defaultVeneraSourceCatalogUrl()))
+    }
+
+    /**
+     * Replaces the added-catalog list while keeping the loaded entries of catalogs that remain.
+     *
+     * Catalogs that are new start loading; removed ones have their in-flight request cancelled.
+     * Nothing here touches installed sources: removing a catalog only stops update checks from it.
+     */
+    private fun applyCatalogList(locations: List<String>) {
+        val normalized = locations
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .distinct()
+            .take(MAX_CATALOGS)
+        val previous = _state.value.catalogs
+        val previousByLocation = previous.associateBy { it.location }
+        val kept = normalized.toSet()
+        previous.forEach { catalog ->
+            if (catalog.location !in kept) catalogJobs.remove(catalog.location)?.cancel()
+        }
+        val catalogs = normalized.map { location ->
+            previousByLocation[location] ?: SourceCatalogUiState(location)
+        }
+        _state.update { it.copy(catalogs = catalogs, catalogListLoaded = true) }
+        persistCatalogList()
+        catalogs.forEach { if (it.status == CatalogStatus.Idle) refreshCatalog(it.location) }
+    }
+
+    private fun persistCatalogList() {
+        if (screenPreferences == null) return
         viewModelScope.launch {
             preferenceWriteMutex.withLock {
-                if (lastAppliedLocation != location) return@withLock
                 try {
                     val preferences = screenPreferences ?: return@withLock
-                    preferences.put(CATALOG_HISTORY_KEY, encodeCatalogHistory(_state.value.catalogHistory))
-                    preferences.put(CATALOG_LOCATION_KEY, location)
+                    preferences.put(
+                        CATALOG_LIST_KEY,
+                        encodeCatalogList(_state.value.catalogs.map { it.location }),
+                    )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    _state.update { it.copy(message = "目录已加载，但地址保存失败，重启后可能无法恢复。") }
+                    _state.update { it.copy(message = "目录已更新，但列表保存失败，重启后可能无法恢复。") }
                 }
             }
         }
+    }
+
+    private fun addCatalog(location: String) {
+        val trimmed = location.trim()
+        if (trimmed.isEmpty()) return
+        if (!isHttpsCatalogLocation(trimmed)) {
+            _state.update { it.copy(message = "来源目录地址必须以 https:// 开头。") }
+            return
+        }
+        val current = _state.value
+        if (current.catalogs.any { it.location == trimmed }) {
+            refreshCatalog(trimmed)
+            return
+        }
+        if (current.catalogs.size >= MAX_CATALOGS) {
+            _state.update { it.copy(message = "最多只能添加 $MAX_CATALOGS 个来源目录。") }
+            return
+        }
+        catalogListEdited = true
+        clearComicScanResults()
+        _state.update {
+            it.copy(
+                catalogs = listOf(SourceCatalogUiState(trimmed)) + it.catalogs,
+                catalogListLoaded = true,
+            )
+        }
+        persistCatalogList()
+        refreshCatalog(trimmed)
+    }
+
+    private fun removeCatalog(location: String) {
+        if (_state.value.catalogs.none { it.location == location }) return
+        catalogListEdited = true
+        catalogJobs.remove(location)?.cancel()
+        clearComicScanResults()
+        _state.update { current ->
+            current.copy(
+                catalogs = current.catalogs.filterNot { it.location == location },
+                message = "已移除来源目录；已安装的漫画源不受影响。",
+            )
+        }
+        persistCatalogList()
     }
 
     private fun openConfiguration(sourceId: SourceId) {
@@ -493,46 +533,73 @@ class SourcesViewModel(
         }
     }
 
-    private fun refreshCatalog() {
-        cancelComicSearch()
+    /**
+     * Loads one added catalog.
+     *
+     * Each catalog owns its request and status, so one slow or broken directory never blocks the
+     * others. A refresh keeps the entries from the last success while it runs, and a failure keeps
+     * them too: the page should still be usable while a directory is temporarily unreachable.
+     */
+    private fun refreshCatalog(location: String) {
         val source = catalogRepository ?: return
-        val location = _state.value.catalogLocation.trim()
-        if (location.isEmpty() || _state.value.catalogStatus == CatalogStatus.Loading) return
-        _state.update { it.copy(catalogStatus = CatalogStatus.Loading) }
-        catalogJob = viewModelScope.launch {
-            when (val result = source.load(location)) {
-                is SourceCatalogResult.Success -> {
-                    val history = rememberCatalogLocation(_state.value.catalogHistory, location)
-                    lastAppliedLocation = location
-                    catalogEdited = false
-                    _state.update {
-                        it.copy(
-                            catalogEntries = result.entries,
-                            catalogStatus = CatalogStatus.Ready,
-                            catalogFailure = null,
-                            catalogHistory = history,
-                        )
+        val trimmed = location.trim()
+        if (trimmed.isEmpty()) return
+        val existing = _state.value.catalogs.firstOrNull { it.location == trimmed } ?: return
+        if (existing.status == CatalogStatus.Loading) return
+        catalogJobs[trimmed]?.cancel()
+        updateCatalog(trimmed) { it.copy(status = CatalogStatus.Loading) }
+        val job = viewModelScope.launch {
+            catalogLoadSemaphore.withPermit {
+                when (val result = source.load(trimmed)) {
+                    is SourceCatalogResult.Success -> updateCatalog(trimmed) {
+                        it.copy(status = CatalogStatus.Ready, entries = result.entries, failure = null)
                     }
-                    if (catalogHistoryLoaded || screenPreferences != null) persistCatalog(location)
-                }
-                is SourceCatalogResult.Failure -> _state.update {
-                    // Keep the entries already on screen: a failed refresh must not erase a list the
-                    // user can still use, and it must not pretend the last answer never existed.
-                    // A failed *switch* also restores the last working catalog, so the address shown
-                    // is always the address that produced the entries below it.
-                    val lastGood = lastAppliedLocation
-                    if (lastGood != null && lastGood != location) {
-                        it.copy(
-                            catalogLocation = lastGood,
-                            catalogStatus = CatalogStatus.Ready,
-                            catalogFailure = result.reason,
-                            message = "无法切换到该目录，仍使用原目录。",
-                        )
-                    } else {
-                        it.copy(catalogStatus = CatalogStatus.Failed, catalogFailure = result.reason)
+                    is SourceCatalogResult.Failure -> updateCatalog(trimmed) {
+                        it.copy(status = CatalogStatus.Failed, failure = result.reason)
                     }
                 }
             }
+        }
+        catalogJobs[trimmed] = job
+        job.invokeOnCompletion {
+            if (catalogJobs[trimmed] === job) catalogJobs.remove(trimmed)
+        }
+    }
+
+    private fun refreshAllCatalogs() {
+        _state.value.catalogs.forEach { refreshCatalog(it.location) }
+    }
+
+    private fun updateCatalog(
+        location: String,
+        transform: (SourceCatalogUiState) -> SourceCatalogUiState,
+    ) {
+        _state.update { current ->
+            current.copy(
+                catalogs = current.catalogs.map {
+                    if (it.location == location) transform(it) else it
+                },
+            )
+        }
+    }
+
+    /** A changed catalog set invalidates any scan rows that pointed at the old entries. */
+    private fun clearComicScanResults() {
+        cancelComicSearch()
+        comicAliasMemoryJob?.cancel()
+        comicAliasesEdited = false
+        _state.update {
+            it.copy(
+                comicQuery = "",
+                comicAliases = "",
+                comicAliasesEdited = false,
+                comicAliasMemory = emptyList(),
+                comicSearchRows = emptyList(),
+                comicSearchPerformed = false,
+                comicScanTimedOut = false,
+                comicAuthorSearchIncomplete = false,
+                comicScanAnchors = emptyList(),
+            )
         }
     }
 
@@ -830,10 +897,10 @@ class SourcesViewModel(
     private fun installCatalogEntry(entry: SourceCatalogEntry) {
         val current = _state.value
         if (entry.scriptUrl in current.installingCatalogUrls) return
-        val catalogLocation = entry.catalogLocation ?: current.catalogLocation.trim()
-        if (catalogLocation.isEmpty()) {
+        val catalogLocation = entry.catalogLocation
+        if (catalogLocation.isNullOrBlank()) {
             _state.update {
-                it.copy(catalogInstallErrors = it.catalogInstallErrors + (entry.scriptUrl to "没有可用的来源目录。"))
+                it.copy(catalogInstallErrors = it.catalogInstallErrors + (entry.scriptUrl to "此来源没有记录所属目录，无法安装。"))
             }
             return
         }
@@ -948,8 +1015,8 @@ class SourcesViewModel(
         if (sourceId in current.updatingSourceIds || sourceId in current.busySourceIds) return
         val source = current.sources.firstOrNull { it.sourceId == sourceId } ?: return
         val entry = current.catalogUpdateFor(source) ?: return
-        val catalogLocation = entry.catalogLocation ?: current.catalogLocation.trim()
-        if (catalogLocation.isEmpty()) {
+        val catalogLocation = entry.catalogLocation
+        if (catalogLocation.isNullOrBlank()) {
             _state.update {
                 it.copy(sourceErrors = it.sourceErrors + (sourceId to "此来源没有记录目录位置，无法更新。"))
             }
@@ -993,7 +1060,9 @@ class SourcesViewModel(
         if (current.updatingAll || current.installing || current.updatingSourceIds.isNotEmpty()) return
         val targets = current.sources.mapNotNull { source ->
             val entry = current.catalogUpdateFor(source) ?: return@mapNotNull null
-            Triple(entry, entry.catalogLocation ?: current.catalogLocation.trim(), source.sourceId)
+            val catalogLocation = entry.catalogLocation?.takeIf(String::isNotBlank)
+                ?: return@mapNotNull null
+            Triple(entry, catalogLocation, source.sourceId)
         }
         if (targets.isEmpty()) return
         val targetIds = targets.mapTo(mutableSetOf()) { it.third }
@@ -1076,11 +1145,17 @@ class SourcesViewModel(
     }
 }
 
+/** Added catalogs, stored as a JSON array; absent means first run, `[]` means all were removed. */
+private const val CATALOG_LIST_KEY = "sources.catalog.history"
+
+/** Legacy single-catalog setting, still read once to migrate older installs. */
 private const val CATALOG_LOCATION_KEY = "sources.catalog.location"
-private const val CATALOG_HISTORY_KEY = "sources.catalog.history"
 private const val LOGIN_HEALTH_KEY = "sources.login.health"
 private const val COMIC_ALIAS_KEY_PREFIX = "sources.comic.aliases."
-private const val MAX_CATALOG_HISTORY = 10
+private const val MAX_CATALOGS = 10
+
+/** Enough parallelism to fill the page quickly without opening a dozen hosts at once. */
+private const val MAX_PARALLEL_CATALOG_LOADS = 3
 
 /** Long enough to fold a burst of typing into one write, short enough to feel immediate. */
 private const val SETTINGS_SAVE_QUIET_MILLIS = 350L
@@ -1088,16 +1163,17 @@ private const val SETTINGS_SAVE_QUIET_MILLIS = 350L
 /** Avoids probing storage for every keystroke while the title is still being typed. */
 private const val ALIAS_MEMORY_READ_DELAY_MILLIS = 300L
 
-private fun rememberCatalogLocation(history: List<String>, location: String): List<String> =
-    (listOf(location.trim()) + history.filterNot { it.trim() == location.trim() })
+private fun encodeCatalogList(locations: List<String>): String =
+    JsonArray(locations.map(::JsonPrimitive)).toString()
+
+/** Null means the stored value is not a readable list, so callers fall back instead of showing none. */
+private fun decodeCatalogList(encoded: String): List<String>? = runCatching {
+    Json.parseToJsonElement(encoded).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+        .map(String::trim)
         .filter(String::isNotEmpty)
-        .take(MAX_CATALOG_HISTORY)
-
-private fun mergeCatalogHistory(primary: List<String>, secondary: List<String>): List<String> =
-    (primary + secondary).distinct().take(MAX_CATALOG_HISTORY)
-
-private fun encodeCatalogHistory(history: List<String>): String =
-    JsonArray(history.map(::JsonPrimitive)).toString()
+        .distinct()
+        .take(MAX_CATALOGS)
+}.getOrNull()
 
 private fun encodeLoginHealth(
     health: Map<SourceId, SourceLoginCheckOutcome>,
@@ -1147,14 +1223,6 @@ private fun decodeComicAliases(encoded: String): List<String> = runCatching {
         .filter(String::isNotEmpty)
         .distinctBy(TitleRelevance::normalizeTitle)
         .take(MAX_COMIC_ALIASES)
-}.getOrDefault(emptyList())
-
-private fun decodeCatalogHistory(encoded: String): List<String> = runCatching {
-    Json.parseToJsonElement(encoded).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
-        .map(String::trim)
-        .filter(String::isNotEmpty)
-        .distinct()
-        .take(MAX_CATALOG_HISTORY)
 }.getOrDefault(emptyList())
 
 /**

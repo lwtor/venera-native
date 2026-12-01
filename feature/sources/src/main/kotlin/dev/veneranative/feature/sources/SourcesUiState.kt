@@ -5,10 +5,23 @@ import dev.veneranative.core.model.SourceId
 import dev.veneranative.core.model.InstalledSourceConfiguration
 import dev.veneranative.data.source.SourceCatalogEntry
 import dev.veneranative.data.source.SourceCatalogFailure
-import dev.veneranative.data.source.defaultVeneraSourceCatalogUrl
 import dev.veneranative.data.comic.ComicAvailabilityRow
 import dev.veneranative.data.comic.ComicAvailabilityState
 import dev.veneranative.data.comic.ComicScanPhase
+import java.net.URI
+
+/** One added catalog and everything the last load knows about it. */
+data class SourceCatalogUiState(
+    val location: String,
+    val status: CatalogStatus = CatalogStatus.Idle,
+    /** Why the last load failed; kept while stale entries remain readable. */
+    val failure: SourceCatalogFailure? = null,
+    val entries: List<SourceCatalogEntry> = emptyList(),
+) {
+    val displayName: String get() = catalogDisplayName(location)
+
+    val isReady: Boolean get() = status == CatalogStatus.Ready
+}
 
 /** Everything the sources screen needs to render, including its own empty state. */
 data class SourcesUiState(
@@ -30,11 +43,13 @@ data class SourcesUiState(
     val catalogInstallErrors: Map<String, String> = emptyMap(),
     /** Per-row update/enable failures, shown under the source they belong to. */
     val sourceErrors: Map<SourceId, String> = emptyMap(),
-    val catalogEntries: List<SourceCatalogEntry> = emptyList(),
-    val catalogStatus: CatalogStatus = CatalogStatus.Idle,
-    val catalogFailure: SourceCatalogFailure? = null,
-    val catalogLocation: String = defaultVeneraSourceCatalogUrl(),
-    val catalogHistory: List<String> = emptyList(),
+    /** Added catalogs in display order; every entry comes from one of them. */
+    val catalogs: List<SourceCatalogUiState> = emptyList(),
+    /**
+     * False until the saved catalog list has been read. An empty list before that point means
+     * "not known yet", not "the user removed every catalog".
+     */
+    val catalogListLoaded: Boolean = false,
     val comicQuery: String = "",
     val comicAliases: String = "",
     /** True once the user touched the alias field, so remembered aliases are no longer merged. */
@@ -63,23 +78,52 @@ data class SourcesUiState(
 
     val canInstall: Boolean get() = installLocation.isNotBlank() && !installing
 
+    /** Every entry from every catalog, in catalog order. */
+    val catalogEntries: List<SourceCatalogEntry> get() = catalogs.flatMap { it.entries }
+
+    val catalogEntryCount: Int get() = catalogs.sumOf { it.entries.size }
+
+    val failedCatalogCount: Int get() = catalogs.count { it.status == CatalogStatus.Failed }
+
+    val loadingCatalogCount: Int get() = catalogs.count { it.status == CatalogStatus.Loading }
+
+    /**
+     * Aggregate status used by screens that only need to know whether any catalog can answer.
+     * A failed catalog never hides entries another catalog already loaded.
+     */
+    val catalogStatus: CatalogStatus
+        get() = when {
+            !catalogListLoaded -> CatalogStatus.Loading
+            catalogs.any { it.status == CatalogStatus.Ready } -> CatalogStatus.Ready
+            catalogs.any { it.status == CatalogStatus.Loading } -> CatalogStatus.Loading
+            catalogs.isNotEmpty() -> CatalogStatus.Failed
+            else -> CatalogStatus.Idle
+        }
+
     fun installedSourceFor(entry: SourceCatalogEntry): InstalledSource? = sources.firstOrNull { source ->
         if (entry.key != null) entry.key == source.sourceId.value else entry.scriptUrl == source.origin
     }
 
+    /**
+     * A newer version in the catalog the source was installed from.
+     *
+     * Searching every loaded catalog is what keeps update detection working for sources that were
+     * installed before the user added or removed another catalog. A newer copy in a *different*
+     * catalog is not an update: it would change the source identity, so it is offered as a switch.
+     */
     fun catalogUpdateFor(source: InstalledSource): SourceCatalogEntry? {
-        if (catalogStatus != CatalogStatus.Ready || source.catalogLocation == null) return null
+        val catalogLocation = source.catalogLocation ?: return null
         return catalogEntries.firstOrNull { entry ->
-            (if (entry.key != null) entry.key == source.sourceId.value else entry.scriptUrl == source.origin) &&
-                entry.catalogLocation == source.catalogLocation &&
+            entry.catalogLocation == catalogLocation &&
+                entry.matches(source) &&
                 entry.version != null && entry.version != source.version
         }
     }
 
-    fun isFromDifferentCatalog(entry: SourceCatalogEntry): Boolean =
-        installedSourceFor(entry)?.catalogLocation?.let { installedCatalog ->
-            entry.catalogLocation != null && installedCatalog != entry.catalogLocation
-        } ?: false
+    fun isFromDifferentCatalog(entry: SourceCatalogEntry): Boolean {
+        val installedCatalog = installedSourceFor(entry)?.catalogLocation ?: return false
+        return entry.catalogLocation != null && installedCatalog != entry.catalogLocation
+    }
 
     val catalogUpdateCount: Int get() = sources.count { catalogUpdateFor(it) != null }
 
@@ -102,7 +146,6 @@ data class SourcesUiState(
             it.state != ComicAvailabilityState.Searching &&
                 it.state != ComicAvailabilityState.Verifying
         }
-
 }
 
 enum class CatalogStatus { Idle, Loading, Ready, Failed }
@@ -111,4 +154,84 @@ enum class SourcesStatus {
     Loading,
     Ready,
     Failed,
+}
+
+/**
+ * One source in one or more catalogs.
+ *
+ * Grouping by the source key is what lets two catalogs describe the same source without showing
+ * two rows that both look installable.
+ */
+internal data class CatalogSourceGroup(
+    val identity: String,
+    val name: String,
+    val description: String?,
+    val entries: List<SourceCatalogEntry>,
+)
+
+internal val SourceCatalogEntry.groupIdentity: String
+    get() = key?.takeIf(String::isNotBlank) ?: scriptUrl
+
+private fun SourceCatalogEntry.matches(source: InstalledSource): Boolean =
+    if (key != null) key == source.sourceId.value else scriptUrl == source.origin
+
+internal enum class CatalogEntryAvailability {
+    NotInstalled,
+    Installed,
+    UpdateAvailable,
+    OtherCatalog,
+}
+
+/**
+ * Aggregates entries by source identity, preserving catalog and catalog-entry order.
+ *
+ * [catalogLocation] limits the result to one catalog; null means every loaded catalog.
+ */
+internal fun SourcesUiState.catalogSourceGroups(catalogLocation: String? = null): List<CatalogSourceGroup> {
+    val catalogOrder = catalogs.withIndex().associate { (index, catalog) -> catalog.location to index }
+    val grouped = LinkedHashMap<String, MutableList<SourceCatalogEntry>>()
+    catalogEntries
+        .filter { catalogLocation == null || it.catalogLocation == catalogLocation }
+        .forEach { entry -> grouped.getOrPut(entry.groupIdentity) { mutableListOf() } += entry }
+    return grouped.map { (identity, unsorted) ->
+        val entries = unsorted.sortedBy { catalogOrder[it.catalogLocation] ?: Int.MAX_VALUE }
+        val installed = entries.firstNotNullOfOrNull { installedSourceFor(it) }
+        CatalogSourceGroup(
+            identity = identity,
+            name = installed?.name ?: entries.first().name,
+            description = entries.firstNotNullOfOrNull { it.description?.takeIf(String::isNotBlank) },
+            entries = entries,
+        )
+    }
+}
+
+internal fun SourcesUiState.catalogEntryAvailability(entry: SourceCatalogEntry): CatalogEntryAvailability {
+    val installed = installedSourceFor(entry) ?: return CatalogEntryAvailability.NotInstalled
+    val sameCatalog = installed.catalogLocation != null && installed.catalogLocation == entry.catalogLocation
+    if (!sameCatalog) return CatalogEntryAvailability.OtherCatalog
+    return if (entry.version != null && entry.version != installed.version) {
+        CatalogEntryAvailability.UpdateAvailable
+    } else {
+        CatalogEntryAvailability.Installed
+    }
+}
+
+internal fun CatalogSourceGroup.hasUpdate(state: SourcesUiState): Boolean =
+    entries.any { state.catalogEntryAvailability(it) == CatalogEntryAvailability.UpdateAvailable }
+
+internal fun CatalogSourceGroup.isInstalled(state: SourcesUiState): Boolean =
+    entries.any { state.installedSourceFor(it) != null }
+
+/** Catalog addresses are remote indexes; anything else is rejected before it reaches storage. */
+internal fun isHttpsCatalogLocation(value: String): Boolean = runCatching {
+    URI(value.trim())
+}.getOrNull()?.let { uri ->
+    uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+} == true
+
+/** The host is the only stable human-readable name a bare JSON index gives us. */
+internal fun catalogDisplayName(location: String): String {
+    val trimmed = location.trim()
+    val host = trimmed.substringAfter("://", trimmed).substringBefore('/').substringBefore('?')
+    return host.ifBlank { trimmed }.ifBlank { "未选择目录" }
 }

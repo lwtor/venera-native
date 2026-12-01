@@ -80,7 +80,7 @@ S4-10C3：data:collection 通过 CollectionRecordStore 读取独立漫画资料/
 | `:feature:explore` | 单源探索：来源与探索页选择、该页的分页内容（列表 / 分区 / 混合三种形状） | Design System、`:data:comic`、`:core:image` |
 | `:feature:search` | 单源搜索和聚合搜索：来源选择、来源能力声明的动态筛选、分页结果、按来源分组预览和隔离错误状态；带可恢复的搜索历史并保存最近来源/聚合/筛选选择。换源搜索复用同一套聚合逻辑与结果列表，区别只是关键词由作品标题种子化、点选结果即打开它自己的详情页，改绑由那一页的「确认换源」完成 | Design System、`:data:comic`、`:data:search`、`:data:settings`、`:core:image` |
 | `:feature:reader` | 阅读器：使用统一 `ChapterRef` 载入页、方向切换、页码、预取及渲染进度；Compose 内管理每页缩放/平移手势状态 | Design System、`:core:model`、`:core:image` |
-| `:feature:sources` | 来源管理：目录与已安装来源管理；可在不安装来源的情况下扫描漫画可用性——逐源搜索、标题相关性/别名/作者锚点匹配，并验证详情、章节与首图，只安装或切换到确认可读的来源 | Design System、`:core:model`、`:core:image`（来源搜索封面与首图尺寸）、`:data:source`、`:data:comic`、`:data:settings` |
+| `:feature:sources` | 来源管理：可同时添加多个目录，按来源标识聚合展示同一来源的多个目录版本；也可在不安装来源的情况下扫描漫画可用性——逐源搜索、标题相关性/别名/作者锚点匹配，并验证详情、章节与首图，只安装或切换到确认可读的来源 | Design System、`:core:model`、`:core:image`（来源搜索封面与首图尺寸）、`:data:source`、`:data:comic`、`:data:settings` |
 | `:source:api` | Runtime、包、调用和结果契约，Feature/Data 使用的 `SourceCore` 五个能力契约，以及上游协议的编解码（`protocol` 包） | `:core:model`、kotlinx.serialization JSON（仅树 API，不用编译器插件） |
 | `:source:core` | `SourceCore` 的引擎实现：读取源声明的能力，把类型化操作映射成上游调用并解析响应。它只依赖 Runtime 契约，因此换引擎不影响它 | `:source:api`、kotlinx.serialization JSON |
 | `:source:engine` | QuickJS 主运行时、受控 Host binding，以及待移除的 AndroidX JavaScriptEngine 兼容实现 | `:source:api`、受控 Host API |

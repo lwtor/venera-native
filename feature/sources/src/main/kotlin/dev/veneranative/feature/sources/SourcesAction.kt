@@ -22,17 +22,23 @@ sealed interface SourcesAction {
     data object RefreshInstalled : SourcesAction
 
     /**
-     * Reloads the catalog location saved by the discovery page, so update detection on the home
-     * page follows a switch made in another route. Ignored once this ViewModel edits its own catalog.
+     * Reloads the catalog list saved elsewhere, so update detection on the home page follows
+     * catalogs added or removed in another route. Ignored once this ViewModel edits its own list.
      */
     data object SyncCatalog : SourcesAction
 
     data object DismissMessage : SourcesAction
 
-    data class CatalogLocationChanged(val value: String) : SourcesAction
+    /** Adds a catalog and starts loading it; an existing location is refreshed instead. */
+    data class AddCatalog(val location: String) : SourcesAction
 
-    data class SelectCatalogLocation(val value: String) : SourcesAction
+    /** Removes a catalog from discovery. Installed sources are not touched. */
+    data class RemoveCatalog(val location: String) : SourcesAction
 
+    /** Reloads one catalog while keeping its last good entries visible. */
+    data class RefreshCatalogLocation(val location: String) : SourcesAction
+
+    /** Reloads every added catalog. */
     data object RefreshCatalog : SourcesAction
 
     data class InstallCatalogEntry(val entry: SourceCatalogEntry) : SourcesAction

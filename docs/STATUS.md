@@ -2,6 +2,49 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-39 来源目录改为多目录同时加载与按来源聚合（DONE）
+
+- 用户需求：目录功能只能使用一个目录，要看另一个还要来回切换；应同时显示多个目录，不同目录中的同一漫画源
+  聚合起来，用户可以选择使用某一个目录的版本，并能查看/添加/删除/刷新目录；原界面「又丑又不好用」。
+- 实现：
+  - 状态模型改为 `SourcesUiState.catalogs: List<SourceCatalogUiState>`，每个目录独立
+    `status`/`failure`/`entries`；`catalogListLoaded` 区分「尚未读到」与「用户移除了全部目录」；聚合
+    `catalogStatus`、目录/条目/失败/读取中计数。
+  - 持久化复用偏好键 `sources.catalog.history` 保存已添加目录 JSON 数组：键不存在时注入默认目录，`[]`
+    表示用户主动移除了全部目录；旧的 `sources.catalog.location` 只读迁移，不再写入。
+  - `SourcesViewModel` 为每个目录维护独立 Job，全局 `Semaphore(3)` 限流；新增
+    `AddCatalog`/`RemoveCatalog`/`RefreshCatalogLocation`，`RefreshCatalog` 改为重载全部目录。刷新与失败
+    均保留上次成功条目，失败原因留在该目录；移除目录只取消请求，不卸载来源。添加目录校验 https、去重
+    （重复即刷新）并限制 10 个。
+  - 更新检测遍历全部已加载目录，但只匹配来源自己的 `catalogLocation`；同一来源在其他目录的新版本作为
+    「改用此目录」切换，不是更新（提前完成 R13）。
+  - 聚合身份为 `key ?: scriptUrl`，保持目录顺序与目录内条目顺序；同一来源显示为一张卡片，卡片内每个目录
+    一行版本与动作（安装/更新/改用此目录/已安装）。
+  - 发现页重写：目录概览（目录数 · 来源数 · 读取中/失败数）、目录筛选 Chip（失败标红）、失败横幅与逐目录
+    重试、来源聚合卡片、目录管理底部弹层（添加地址、单目录刷新/移除、全部刷新）、移除确认说明「不卸载来源、
+    只是不再从该目录检查更新」；安装与跨目录切换确认包含目标目录、版本、脚本地址与替换说明。
+  - 首页汇总文案改为「已添加目录中有 N 个来源可更新」；按作品扫描文案改为搜索已添加目录；路由
+    `SourceDiscovery(catalogLocation?)` 语义改为「确保该目录在列表中」，等待目录列表恢复完成后才添加，避免
+    覆盖已保存的目录。
+  - 版本升至 2.13.0（versionCode 2_013_000）。
+- 验证：
+  - `sh gradlew :feature:sources:testDebugUnitTest --console=plain` — BUILD SUCCESSFUL。新增/更新单测覆盖
+    默认目录首启、多目录恢复、旧单目录迁移、添加/移除持久化、全部移除后保持 `[]`、失败刷新保留条目、
+    无效/重复目录、跨路由 `SyncCatalog`、晚到偏好不覆盖、跨目录批量更新、跨目录切换、聚合分组、扫描覆盖
+    全部目录。
+  - `sh gradlew :feature:sources:compileDebugAndroidTestKotlin --console=plain` — BUILD SUCCESSFUL。
+    `SourceDiscoveryScreenTest` 更新为双目录聚合、失败横幅与重试、管理弹层移除确认、添加目录等场景（仅编译）。
+  - `sh gradlew :app:assembleDebug --console=plain` — BUILD SUCCESSFUL。
+  - `git diff --check` — PASS。
+  - 尚未真机走查：多目录同时加载的视觉、底部弹层交互、移除目录后的首页更新提示、深色/大字体。
+- 已知限制/风险：
+  - 目录条目仍无离线缓存（R16）；刷新失败只能保留本次会话中上次成功的条目。
+  - 启动时最多并发读取 3 个目录；目录更多时其余显示「读取中」，没有逐目录排队文案。
+  - 版本比较仍只判断版本字符串是否不同，没有新旧排序语义。
+  - 来源详情、搜索页来源选择、换源页与候选详情仍为旧实现（规划中的 M3/M4）。
+- 决策：多目录状态、持久化与聚合记录于 `docs/adr/0023-multi-source-catalogs.md`；ADR-0022 中
+  「更新检测只按当前目录」的后果已由本轮提前完成 R13 解决。目录条目离线缓存继续留待 R16。
+
 ## U-38 漫画源管理重构 M1+M2：我的来源与发现来源（DONE）
 
 - 用户反馈：漫画源的添加、设置与切换混在两个 Tab 和多个入口里，不知道下一步该点哪里；UI 也不好用。批准按
