@@ -40,7 +40,9 @@ fun SourcesRoute(
     // flashing a loader or throwing away a readable list.
     LaunchedEffect(Unit) {
         viewModel.onAction(SourcesAction.RefreshInstalled)
-        if (!searchOnly) viewModel.onAction(SourcesAction.SyncCatalog)
+        // Both routes read catalog entries. The scan page can stay alive across catalog edits made
+        // on another route, so it syncs the list too instead of scanning a stale (or empty) one.
+        viewModel.onAction(SourcesAction.SyncCatalog)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
     if (searchOnly) {

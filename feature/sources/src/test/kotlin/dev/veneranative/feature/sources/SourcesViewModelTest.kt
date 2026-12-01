@@ -777,6 +777,40 @@ class SourcesViewModelTest {
     }
 
     @Test
+    fun `the scan page revives after a catalog is added on another route`() = runTest(dispatcher) {
+        val addedUrl = "https://example.com/added/index.json"
+        val entry = SourceCatalogEntry(
+            name = "Demo One",
+            key = "one",
+            version = "2.0.0",
+            description = null,
+            scriptUrl = "https://cdn.example/one.js",
+            catalogLocation = addedUrl,
+        )
+        val preferences = FakePreferences().apply {
+            put("sources.catalog.history", "[]")
+        }
+        val catalog = FakeSourceCatalogRepository(SourceCatalogResult.Success(listOf(entry)))
+        val scan = SourcesViewModel(repository, catalog, preferences)
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), scan.state.value.catalogs.map { it.location })
+        assertEquals(CatalogStatus.Idle, scan.state.value.catalogStatus)
+        scan.onAction(SourcesAction.ComicQueryChanged("one piece"))
+        advanceUntilIdle()
+
+        // Discovery edits the saved list while this instance stays alive.
+        preferences.put("sources.catalog.history", """["$addedUrl"]""")
+        scan.onAction(SourcesAction.SyncCatalog)
+        advanceUntilIdle()
+
+        assertEquals(listOf(addedUrl), scan.state.value.catalogs.map { it.location })
+        assertEquals(CatalogStatus.Ready, scan.state.value.catalogStatus)
+        assertEquals(listOf(entry), scan.state.value.catalogEntries)
+        // The old query and alias state belonged to the empty list and must not survive the sync.
+        assertEquals("", scan.state.value.comicQuery)
+    }
+
+    @Test
     fun `late preferences do not overwrite a catalog list edited in this instance`() = runTest(dispatcher) {
         val preferences = FakePreferences()
         preferences.put("sources.catalog.location", "https://example.com/saved.json")

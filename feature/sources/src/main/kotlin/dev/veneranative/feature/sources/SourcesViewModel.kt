@@ -241,6 +241,9 @@ class SourcesViewModel(
             } ?: return@launch
             if (catalogListEdited) return@launch
             if (stored == _state.value.catalogs.map { it.location }) return@launch
+            // The scan rows and the alias field belong to the old entry set; keeping them would
+            // show results the current catalogs can no longer explain.
+            clearComicScanResults()
             applyCatalogList(stored)
         }
     }

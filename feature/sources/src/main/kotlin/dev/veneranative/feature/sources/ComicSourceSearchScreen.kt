@@ -35,6 +35,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.veneranative.core.designsystem.component.ComicCoverCard
@@ -51,6 +52,9 @@ import dev.veneranative.data.comic.ComicResultQuality
 import dev.veneranative.data.comic.ComicScanPhase
 import dev.veneranative.data.comic.ComicVerificationFailure
 import dev.veneranative.data.comic.ComicVerificationState
+
+/** Submit action of the scan form; disabled until a catalog can answer. */
+internal const val COMIC_SCAN_SUBMIT_TAG = "comic_scan_submit"
 
 @Composable
 fun ComicSourceSearchScreen(
@@ -131,7 +135,7 @@ private fun ComicScanFormScreen(
             )
             Button(
                 onClick = { onAction(SourcesAction.SearchCatalogForComic) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag(COMIC_SCAN_SUBMIT_TAG),
                 enabled = state.comicQuery.isNotBlank() && state.catalogStatus == CatalogStatus.Ready,
             ) { Text("搜索并验证") }
             if (state.catalogStatus == CatalogStatus.Loading) {
@@ -147,6 +151,12 @@ private fun ComicScanFormScreen(
                 Text(
                     "来源目录读取失败，请返回发现来源页刷新后重试。",
                     color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            } else if (state.catalogStatus == CatalogStatus.Idle) {
+                Text(
+                    "还没有添加来源目录。请返回漫画源页，通过“添加 → 目录”添加来源目录后再扫描。",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }

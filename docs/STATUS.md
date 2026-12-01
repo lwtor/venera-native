@@ -2,6 +2,35 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-40 修正按漫画扫描在目录变更后失效与空目录无提示（DONE）
+
+- 用户反馈：2.13.0 后「按漫画查找来源」不能用了。
+- 根因：
+  - 扫描页使用独立的 `SourcesViewModel` 且随 Activity 常驻。2.13.0 起目录列表可以为空，也可以在其他
+    页面增删，但扫描路由进入时只发送 `RefreshInstalled`、不发送 `SyncCatalog`。
+  - 因此该实例一旦在目录为空时创建（例如用户在新目录管理里移除了全部目录），扫描按钮会静默禁用；
+    之后在发现页重新添加目录，返回扫描页仍是旧列表，必须重启应用才恢复。
+- 修复：
+  - 扫描路由进入时同样发送 `SyncCatalog`；`syncCatalogList` 在列表真正变化时清空旧的扫描行、标题与
+    别名记忆，避免展示当前目录解释不了的结果。
+  - 扫描表单在目录为空（`CatalogStatus.Idle`）时显示「还没有添加来源目录。请返回漫画源页，通过
+    “添加 → 目录”添加来源目录后再扫描。」，不再静默禁用按钮。
+  - 提交按钮新增测试标签 `COMIC_SCAN_SUBMIT_TAG`。
+  - 版本升至 2.13.1（versionCode 2_013_001）。
+- 验证：
+  - `sh gradlew :feature:sources:compileDebugKotlin :feature:sources:compileDebugUnitTestKotlin :feature:sources:compileDebugAndroidTestKotlin --console=plain` — BUILD SUCCESSFUL。
+  - `sh gradlew :feature:sources:testDebugUnitTest --console=plain` — BUILD SUCCESSFUL（新增「扫描页在
+    其他路由添加目录后恢复」用例：空列表 → 预置查询 → `SyncCatalog` → 目录加载、`Ready`、查询清空）。
+  - `sh gradlew :app:assembleDebug --console=plain` — BUILD SUCCESSFUL。
+  - 模拟器复现与验证：2.13.0 Release 构建在移除全部目录后重建扫描页，按钮静默禁用；重新添加目录并返回
+    扫描页仍禁用。修复后的 Debug 构建在空列表时显示上述文案，重新添加目录后返回扫描页按钮恢复可用，
+    无需重启。新增 `ComicSourceSearchScreenTest`（androidTest）覆盖空列表文案/禁用与目录就绪/启用（仅编译）。
+  - `git diff --check` — PASS。
+- 已知限制/风险：
+  - 目录全部移除时，扫描仍要求先添加目录；已安装来源参与扫描的入口依赖目录可用的聚合状态，未单独放开。
+  - 扫描页成功加载的条目仍无离线缓存（R16）。
+- 决策：路由进入时必须同步目录列表与空列表必须给出明确文案，已补记到 `docs/adr/0023-multi-source-catalogs.md`。
+
 ## U-39 来源目录改为多目录同时加载与按来源聚合（DONE）
 
 - 用户需求：目录功能只能使用一个目录，要看另一个还要来回切换；应同时显示多个目录，不同目录中的同一漫画源

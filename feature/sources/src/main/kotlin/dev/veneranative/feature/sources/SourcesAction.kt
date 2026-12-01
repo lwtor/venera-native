@@ -22,7 +22,7 @@ sealed interface SourcesAction {
     data object RefreshInstalled : SourcesAction
 
     /**
-     * Reloads the catalog list saved elsewhere, so update detection on the home page follows
+     * Reloads the catalog list saved elsewhere, so update detection and the comic scan follow
      * catalogs added or removed in another route. Ignored once this ViewModel edits its own list.
      */
     data object SyncCatalog : SourcesAction
