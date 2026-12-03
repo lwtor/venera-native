@@ -500,9 +500,11 @@ internal suspend fun List<Deferred<Unit>>.awaitAllCancellable() {
 /**
  * Maps an absolute content offset to a `(itemIndex, offsetWithinItem)` scroll target.
  *
- * [itemHeightsPx] are the full laid-out heights of each item (tile height plus its spacing);
- * [contentPaddingPx] is the padding before the first item. The offset is clamped to the scrollable
- * range so a zoom near the strip end never scrolls past the content.
+ * The mapping runs in the padding-less content coordinate system (U-47): item i starts at
+ * `Σ heights before it`, and the landing point of `(i, o)` is `Σ before(i) + o` —
+ * `requestScrollToItem(i, o)` scrolls to exactly that and places item i at offset −o; the leading
+ * content padding is not part of the scroll coordinate. [contentPaddingPx] only participates in
+ * the scrollable-range clamp so a zoom near the strip end never scrolls past the content.
  */
 internal fun zoomScrollTarget(
     absoluteOffsetPx: Float,
@@ -514,7 +516,7 @@ internal fun zoomScrollTarget(
     val total = contentPaddingPx * 2f + itemHeightsPx.sum()
     val maxScroll = (total - viewportHeightPx).coerceAtLeast(0f)
     val target = absoluteOffsetPx.coerceIn(0f, maxScroll)
-    var cursor = contentPaddingPx
+    var cursor = 0f
     itemHeightsPx.forEachIndexed { index, itemHeight ->
         if (target < cursor + itemHeight || index == itemHeightsPx.lastIndex) {
             return index to (target - cursor).roundToInt().coerceAtLeast(0)
@@ -527,21 +529,23 @@ internal fun zoomScrollTarget(
 /**
  * The absolute content offset of the list viewport, in the current (committed-scale) layout.
  *
- * `LazyListLayoutInfo.visibleItemsInfo.first().offset` is the first visible item's position relative
- * to the viewport top, so negating it (the pre-U-43 mistake) loses every item height above the first
- * visible item and makes a deep-scroll zoom anchor collapse to the strip start. The real content
- * coordinate of the viewport top is the first visible item's content start — content padding plus
- * the heights of all items before it — minus that item's offset. Callers fall back to 0 when the
- * layout info has no visible items yet.
+ * `LazyListItemInfo.offset` is a *content-area relative* coordinate (foundation ≥ 1.12, U-47): the
+ * leading content padding band is a negative-offset region (`viewportStartOffset =
+ * −beforeContentPadding`), so the real scroll position — the content coordinate of the viewport
+ * top in the padding-less content space — is the first visible item's content start minus its
+ * offset: `scroll = Σ heights before the first visible item − offset`. `requestScrollToItem(i, o)`
+ * places item i at offset −o and scrolls to exactly `Σ before(i) + o`, so this function is the
+ * exact inverse of [zoomScrollTarget]. The pre-U-47 version added `contentPaddingPx`, which
+ * over-reported the scroll by P; through the zoom commit plan that error doubled and landed back
+ * shallow by P, netting `+P` on the landing point — the anchored content point visibly jumped up
+ * by P on every zoom-in commit while restore cancelled out (which is why only zoom-in jumped).
+ * Callers fall back to 0 when the layout info has no visible items yet.
  */
 internal fun absoluteScrollOffsetPx(
     firstVisibleIndex: Int,
     firstVisibleOffsetPx: Int,
     itemHeightsPx: List<Float>,
-    contentPaddingPx: Float,
-): Float = contentPaddingPx +
-    itemHeightsPx.take(firstVisibleIndex.coerceAtLeast(0)).sum() -
-    firstVisibleOffsetPx
+): Float = itemHeightsPx.take(firstVisibleIndex.coerceAtLeast(0)).sum() - firstVisibleOffsetPx
 
 /**
  * The transient window translation that keeps [tap] over the same content point at [relativeScale].

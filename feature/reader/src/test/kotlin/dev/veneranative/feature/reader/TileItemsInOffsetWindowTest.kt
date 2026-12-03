@@ -42,7 +42,8 @@ class TileItemsInOffsetWindowTest {
 
     @Test fun `window covers the visible strip plus the viewport-height margins`() {
         val heights = tileItemHeightsPxAt(pages, viewport, 1f, decoder, tilePaddingPx = 8f)
-        // Item boundaries at 1x: [8,616) [616,1224) [1224,1832) [1832,2440).
+        // Item boundaries at 1x in the padding-less content coordinate (U-47):
+        // [0,608) [608,1216) [1216,1824) [1824,2432).
         // Offset 700 with viewport 100 -> window [600, 900] -> items 0 and 1.
         assertEquals(0..1, tileItemsInOffsetWindow(700f, 100f, heights, contentPaddingPx = 8f))
         // Deep in item 3: window [2300, 2600] -> item 3 only (the end clamps to the last item).

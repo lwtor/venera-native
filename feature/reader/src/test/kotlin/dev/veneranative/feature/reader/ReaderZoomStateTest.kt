@@ -136,25 +136,65 @@ class ReaderZoomStateTest {
 
     @Test fun `scroll target maps an absolute offset to an item and clamps to the range`() {
         val heights = listOf(100f, 100f, 100f)
+        // Padding-less content coordinates (U-47): item i starts at Σ heights before it.
         assertEquals(0 to 0, zoomScrollTarget(0f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
-        assertEquals(1 to 40, zoomScrollTarget(150f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
-        // total = 20 + 300 = 320, maxScroll = 220 -> last item, offset 10.
-        assertEquals(2 to 10, zoomScrollTarget(500f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
+        assertEquals(1 to 50, zoomScrollTarget(150f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
+        // total = 20 + 300 = 320, maxScroll = 220 -> last item, offset 220 - 200 = 20.
+        assertEquals(2 to 20, zoomScrollTarget(500f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
         assertEquals(0 to 0, zoomScrollTarget(50f, emptyList(), contentPaddingPx = 10f, viewportHeightPx = 100f))
     }
 
     @Test fun `absolute scroll offset sums the heights above the first visible item`() {
-        // firstVisible=5, offset=-300: the item's content start is 10 + 500 = 510, and its offset
-        // places it 300px above the viewport top, so the viewport top sits at 510 + 300 = 810.
-        assertEquals(
-            810f,
-            absoluteScrollOffsetPx(5, -300, List(6) { 100f }, contentPaddingPx = 10f),
-            0f,
-        )
+        // firstVisible=5, offset=-300: the item's content start is 500 (padding is NOT part of the
+        // scroll coordinate, U-47), and its offset places it 300px above the viewport top, so the
+        // viewport top sits at 500 + 300 = 800 — the exact landing point of requestScrollToItem(5, 300).
+        assertEquals(800f, absoluteScrollOffsetPx(5, -300, List(6) { 100f }), 0f)
         // Defensive: an empty layout and a negative index must not crash or go negative. With no
-        // items the viewport top sits at the content start (the padding itself).
-        assertEquals(10f, absoluteScrollOffsetPx(0, 0, emptyList(), contentPaddingPx = 10f), 0f)
-        assertEquals(10f, absoluteScrollOffsetPx(-1, 0, listOf(100f), contentPaddingPx = 10f), 0f)
+        // items the viewport top sits at the content start (0 in the padding-less coordinate).
+        assertEquals(0f, absoluteScrollOffsetPx(0, 0, emptyList()), 0f)
+        assertEquals(0f, absoluteScrollOffsetPx(-1, 0, listOf(100f)), 0f)
+    }
+
+    @Test fun `zoom scroll target and absolute scroll offset are exact inverses`() {
+        val heights = listOf(100f, 100f, 100f)
+        val padding = 10f
+        val viewportHeight = 100f
+        val maxScroll = padding * 2f + heights.sum() - viewportHeight  // 220
+        listOf(0f, 1f, 50f, 150f, 219f, 220f, 500f).forEach { target ->
+            val (index, offset) = zoomScrollTarget(target, heights, padding, viewportHeight)
+            val landed = heights.take(index).sum() + offset
+            assertEquals(target.coerceIn(0f, maxScroll), landed, 0.01f)
+            // The scroll reader is the exact inverse of the scroll target mapper (U-47).
+            assertEquals(landed, absoluteScrollOffsetPx(index, -offset, heights), 0.01f)
+        }
+        // Single-item list, including the tail clamp (maxScroll = 20 + 100 - 100 = 20).
+        listOf(0f, 50f, 500f).forEach { target ->
+            val (index, offset) = zoomScrollTarget(target, listOf(100f), padding, viewportHeight)
+            val landed = listOf(100f).take(index).sum() + offset
+            assertEquals(target.coerceIn(0f, 20f), landed, 0.01f)
+            assertEquals(landed, absoluteScrollOffsetPx(index, -offset, listOf(100f)), 0.01f)
+        }
+    }
+
+    @Test fun `the zoom commit keeps the tapped content point at the tap for any scroll and tap`() {
+        val state = ReaderZoomState()
+        listOf(0f, 50f, 100f, 1000f).forEach { scroll ->
+            listOf(0f, 25f, 50f, 75f, 100f).forEach { tapY ->
+                val plan = state.computeCommit(
+                    newScale = 2f,
+                    relativeScale = 1f,
+                    translationX = 0f,
+                    translationY = 0f,
+                    anchor = Offset(50f, tapY),
+                    viewport = viewport,
+                    scrollYPx = scroll,
+                )
+                // Post-commit screen y of the tapped point = 2 * layoutY - target scroll; it must
+                // equal the tap — the user-visible "the content does not jump" criterion (U-47).
+                // With the pre-U-47 padding errors the landing was off by +P and the point jumped.
+                assertEquals(tapY, 2f * (scroll + tapY) - plan.targetScrollYPx, 0.01f)
+            }
+        }
     }
 
     @Test fun `tile translations are compensated for the render scale and continuous with the commit`() {

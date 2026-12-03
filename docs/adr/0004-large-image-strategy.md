@@ -282,3 +282,18 @@ WorkManager 2.12.0 的 `work-testing` 工件在当前镜像缺失，与工具链
   2. **取消与打断自洽**：异步提交复用动画 job 槽位，三个打断入口（`onTransformStart` / 再次双击 / 横向 `onPan`）经 `cancelZoomAnimation()` 覆盖取消；取消后瞬态保持未提交原值，`onTransformStart` 的同步 `commitTransientToLayout` 基于它重新 plan——被打断的提交不会落地。
   3. **CancellationException 必须重抛**：预取等待若用 `runCatching { awaitAll() }`，job 被取消时 CE 被吞，协程会继续执行其后的**非挂起**提交调用（取消不阻止非挂起代码），造成「已取消的动画仍然提交了布局」的脏状态。工具 `awaitAllCancellable` 只吞非 CE 失败、CE 一律重抛，双击与捏合两条预取路径统一使用。
 - 与第 10/11 节的关系及已知限制：提交式缩放、原子锚定、瓦片级补偿平移不变；等待窗内极端大图解码超时时提交顺延（画面停在终帧，无跳变）；捏合预取窗口同 11.4 的边距估算。
+
+### 11.6 LazyList 坐标系语义：offset 是内容区相对坐标（2026-12-03，U-47）
+
+- 状态：Accepted；修正第 11.1 节第 1 条以来对 `LazyListItemInfo.offset` 的错误理解，提交式缩放与原子锚定模型不变。
+- 语义（foundation 1.12.1 源码 + androidx 官方 LazyScrollTest 双重确认）：
+  1. `LazyListItemInfo.offset` 是**内容区相对坐标**，不是屏幕相对坐标：前导 contentPadding 带是负偏移区 `[−P, 0)`，`viewportStartOffset = −beforeContentPadding` 无条件成立；官方测试 `scrollToItem(3, −10)` 断言 item3 的 offset = +10，即 offset = −scrollOffset 的纯 placement 值。
+  2. `requestScrollToItem(i, o)` 的真实落点：item i 的 offset = −o；真实滚动位置（padding 不计入 scrollOffset 坐标系）= `Σbefore(i) + o`。屏幕位置 = offset + P（rest 时 item0 offset=0、屏幕 y=+P，padding 可见）。
+  3. 由此，绝对滚动读取的正确公式是 `scroll = Σbefore − offset`（与 `zoomScrollTarget` 互逆），锚点落点的正确映射是 cursor 从 0 起。
+- 两处 +P 错误的合成方向分析（解释「放大跳、还原不跳」）：
+  - 读取侧 `absoluteScrollOffsetPx = P + Σbefore − offset` 多加 P → `currentScrollY()` 恒比真实滚动大 P → 计划的锚点内容点深 P。
+  - 提交式锚定 `T = 2B − tap.y` 对 B（含 +P 的基点）线性，故 +P 翻倍为 +2P；落点侧 `zoomScrollTarget` cursor 从 P 起又浅 P → 净效果 = 理想落点 +P → 点击点落在 tap.y 上方 P（≈8dp）→ 放大方向可感知上跳。
+  - 还原方向 `T = B·(1/oldScale) − tap.y` 与落点的两个 P 误差恰好抵消（s_landed 精确回到放大前滚动位置）→ 位置上无感。
+- 修正内容：`absoluteScrollOffsetPx = Σbefore − offset`（删除 padding 参数）；`zoomScrollTarget` cursor 从 0 起（落点 = Σbefore(i) + o，padding 仅参与可滚范围 clamp）；`tileItemIndexAtOffset` cursor 同步从 0 起（预取窗口与锚点共用坐标系）；U-45 的 `alreadyAnchored` padding 项回退为 `|offset + o| ≤ 1`（U-45 误判 offset 含 padding）。
+- 回归防线：往返不变量测试——`zoomScrollTarget(T) → (i,o) → 落点 Σbefore(i)+o == clamp(T)` 且 `absoluteScrollOffsetPx(i, −o) == 落点`（互逆）；computeCommit 锚点不变量 `2(s + tap.y) − target == tap.y`（newScale=2，对 scroll×tap.y 多组取值）。
+- 已知限制：锚点落点存在 `roundToInt` 取整误差（≤0.5px），不可感知。

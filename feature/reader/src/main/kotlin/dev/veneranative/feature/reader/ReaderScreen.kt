@@ -1586,7 +1586,6 @@ private fun ZoomableCanvas(
             firstVisibleIndex = first.index,
             firstVisibleOffsetPx = first.offset,
             itemHeightsPx = itemHeightsPx,
-            contentPaddingPx = contentPaddingPx,
         )
     }
 
@@ -1658,12 +1657,10 @@ private fun ZoomableCanvas(
         pendingScroll = null
         val (index, offset) = zoomScrollTarget(target, itemHeightsPx, contentPaddingPx, viewportHeightPx)
         val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
-        // LazyListItemInfo.offset is relative to the layout start and includes the leading content
-        // padding, so after requestScrollToItem(index, o) the first item rests at
-        // contentPaddingPx - o, not at -o (U-45: without the padding term this check was off by
-        // contentPaddingPx and the fallback re-scrolled on every commit).
-        val alreadyAnchored = first != null && first.index == index &&
-            abs(first.offset - (contentPaddingPx - offset)) <= 1
+        // LazyListItemInfo.offset is a content-area relative coordinate (U-47): after
+        // requestScrollToItem(index, o) the first item rests at offset −o — the leading content
+        // padding is not part of the scroll coordinate, so no padding term belongs here.
+        val alreadyAnchored = first != null && first.index == index && abs(first.offset + offset) <= 1
         if (!alreadyAnchored) listState.scrollToItem(index, offset)
     }
 
@@ -2080,14 +2077,20 @@ internal fun tileItemHeightsPxAt(
     pages.flatMap { page -> planContinuousTilesPerPage(page, viewport, scale, decoder) }
         .map { it.displayHeightPx + tilePaddingPx }
 
-/** The index of the item that contains the absolute content offset [offsetPx], clamped to bounds. */
+/** The index of the item that contains the absolute content offset [offsetPx], clamped to bounds.
+ *
+ * The cursor walks the padding-less content coordinate system — item i starts at `Σ heights
+ * before it` — the same one [zoomScrollTarget] and [absoluteScrollOffsetPx] use, so the zoom
+ * prefetch window and the zoom anchor agree (U-47: the leading content padding is not part of the
+ * scroll coordinate).
+ */
 internal fun tileItemIndexAtOffset(
     offsetPx: Float,
     itemHeightsPx: List<Float>,
     contentPaddingPx: Float,
 ): Int {
     if (itemHeightsPx.isEmpty()) return 0
-    var cursor = contentPaddingPx
+    var cursor = 0f
     itemHeightsPx.forEachIndexed { index, itemHeight ->
         if (offsetPx < cursor + itemHeight || index == itemHeightsPx.lastIndex) return index
         cursor += itemHeight
