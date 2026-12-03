@@ -1093,14 +1093,26 @@ private fun ContinuousPages(
         handler = doubleTapZoomHandler,
         register = true,
     ) {
+        // Panning happens on the tiles, inside the scaled layer (U-43: node-level translation
+        // moves the clipped window only, exposing the background). The graphicsLayer lambda only
+        // reads state to update layer properties, so pans do not recompose.
+        val tilePanModifier = Modifier.graphicsLayer {
+            translationX = zoomState.tileTranslationX
+            translationY = zoomState.tileTranslationY
+        }
         items(items, key = { stableTileKey(it) }) { item ->
-            PageTile(
-                item = item,
-                pageNumber = state.pageNumber(item.page.index),
-                decoder = decoder,
-                modifier = Modifier.padding(vertical = 4.dp),
-                onRetry = { onAction(ReaderAction.RetryPage(item.page.index)) },
-            )
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                PageTile(
+                    item = item,
+                    pageNumber = state.pageNumber(item.page.index),
+                    decoder = decoder,
+                    modifier = tilePanModifier.padding(vertical = 4.dp),
+                    onRetry = { onAction(ReaderAction.RetryPage(item.page.index)) },
+                )
+            }
         }
     }
 }
@@ -1419,8 +1431,14 @@ private fun PagedPage(
         register = isCurrentPage,
     ) {
         item(key = page.imageRef) {
+            // Same tile-level compensated pan as ContinuousPages: the paged page's Column is the
+            // "tile" that receives the translation inside the scaled layer.
+            val tilePanModifier = Modifier.graphicsLayer {
+                translationX = zoomState.tileTranslationX
+                translationY = zoomState.tileTranslationY
+            }
             Column(
-                modifier = Modifier
+                modifier = tilePanModifier
                     .fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -1442,10 +1460,12 @@ private fun PagedPage(
  * A zoomable page canvas shared by continuous and paged reading.
  *
  * Zoom is committed to layout: tiles are planned at [ReaderZoomState.scale], vertical browsing is the
- * list's real scroll (so panned-to content is always composed and decoded, never blank), and
- * horizontal panning is a clamped translation over the full zoomed width. A pinch shows a transient
- * [graphicsLayer] transform for finger-following; on release the transform is committed and the list
- * is scrolled so the content point under the gesture centroid stays put.
+ * list's real scroll (so panned-to content is always composed and decoded, never blank), and horizontal
+ * panning is a clamped translation applied on the tiles inside the scaled layer (the list clips to
+ * its own bounds, so a node-level translation could only move the clipped window and expose the
+ * background). A pinch or double-tap animation shows a transient [graphicsLayer] transform for
+ * finger-following; on release the transform is committed and the list is scrolled so the content
+ * point under the gesture centroid stays put.
  */
 @Composable
 private fun ZoomableCanvas(
@@ -1463,9 +1483,19 @@ private fun ZoomableCanvas(
     var pendingScroll by remember { mutableStateOf<Float?>(null) }
     val contentLayoutHeightPx = itemHeightsPx.sum() + contentPaddingPx * 2f
     val viewportHeightPx = viewport.heightPx.toFloat()
+    val animationScope = rememberCoroutineScope()
+    var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
 
-    fun currentScrollY(): Float =
-        -(listState.layoutInfo.visibleItemsInfo.firstOrNull()?.offset ?: 0).toFloat()
+    fun currentScrollY(): Float {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val first = visible.firstOrNull() ?: return 0f
+        return absoluteScrollOffsetPx(
+            firstVisibleIndex = first.index,
+            firstVisibleOffsetPx = first.offset,
+            itemHeightsPx = itemHeightsPx,
+            contentPaddingPx = contentPaddingPx,
+        )
+    }
 
     // After a zoom commit the tiles are re-planned, so item heights change; re-anchor the scroll once
     // the new heights are known so the tapped/pinched content point stays under the finger. The scale
@@ -1487,6 +1517,8 @@ private fun ZoomableCanvas(
             return@SideEffect
         }
         handler.onTransformStart = { centroid ->
+            zoomAnimationJob?.cancel()
+            zoomAnimationJob = null
             gestureAnchor = centroid
             zoomState.beginGesture()
         }
@@ -1495,7 +1527,17 @@ private fun ZoomableCanvas(
             zoomState.updateGesture(centroid, pan, factor, viewport, contentLayoutHeightPx)
         }
         handler.onDoubleTap = { tap ->
-            zoomState.toggleZoomAt(tap, viewport, currentScrollY())?.let { pendingScroll = it.targetScrollYPx }
+            // A re-tap while an animation still runs replaces it from the current transient values
+            // (no snap-back); the cancelled tween leaves the transient state exactly as rendered.
+            zoomAnimationJob?.cancel()
+            zoomAnimationJob = animationScope.launch {
+                zoomState.animateToggleZoom(
+                    tap = tap,
+                    viewport = viewport,
+                    scrollYPx = currentScrollY(),
+                    contentLayoutHeightPx = contentLayoutHeightPx,
+                ) { commit -> pendingScroll = commit.targetScrollYPx }
+            }
         }
         handler.onPan = { _, pan ->
             when {
@@ -1503,6 +1545,8 @@ private fun ZoomableCanvas(
                 // Horizontal intent owns the gesture; vertical intent falls through to the list so
                 // scrolling (and flinging) through the page keeps working while zoomed.
                 abs(pan.x) > abs(pan.y) -> {
+                    zoomAnimationJob?.cancel()
+                    zoomAnimationJob = null
                     zoomState.panHorizontal(pan.x, viewport)
                     true
                 }
@@ -1510,6 +1554,8 @@ private fun ZoomableCanvas(
             }
         }
         handler.onGestureEnd = {
+            zoomAnimationJob?.cancel()
+            zoomAnimationJob = null
             zoomState.commitGesture(gestureAnchor, viewport, currentScrollY())?.let { pendingScroll = it.targetScrollYPx }
         }
     }
@@ -1518,12 +1564,14 @@ private fun ZoomableCanvas(
         state = listState,
         modifier = modifier
             .fillMaxSize()
+            // Scale only: the list clips content to its own bounds, so a node-level translation
+            // would move the clipped window and expose the background. Panning is applied on the
+            // tiles themselves (see the callers' tilePanModifier), compensated so the on-screen
+            // displacement equals the gesture offset.
             .graphicsLayer {
                 scaleX = zoomState.renderScale
                 scaleY = zoomState.renderScale
                 transformOrigin = TransformOrigin.Center
-                translationX = zoomState.gestureOffsetX
-                translationY = zoomState.gestureOffsetY
             }
             .testTag(if (zoomState.isZoomed) "reader-zoomed" else "reader-not-zoomed"),
         userScrollEnabled = !zoomState.isGesturing,

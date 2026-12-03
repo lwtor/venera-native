@@ -2,6 +2,30 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-43 阅读器缩放三缺陷：双击跳首页、放大白边、无动画（DONE）
+
+- 用户反馈（U-42 布局级缩放真机走查）：双击放大后视图直接跳到第一页；放大后左右两侧出现白边；双击放大/缩小无动画，生硬。
+- 根因（三处，均在源码核实）：
+  - 跳第一页：`ZoomableCanvas.currentScrollY()` 返回 `-(visibleItemsInfo.firstOrNull()?.offset ?: 0)`。Compose 的 `visibleItemsInfo.first().offset` 是「item 相对 LazyColumn 视口顶部的位置」（量级仅一个 item 高），不是从内容起点算的绝对滚动距离；`resolveCommit` 用它算 `baseY`，丢失 firstVisible 之前全部 item 高度 → `targetScrollYPx` 过小 → 映射到内容顶部附近 → 跳第一页。JVM 测试只喂过 `scrollYPx=0/50`，掩盖了该缺陷。
+  - 左右白边：`LazyColumn` 节点级 `graphicsLayer` 带 `translationX/translationY`，但 LazyColumn 将内容裁剪到自身边界（视口宽），节点级平移只能移动已裁剪窗口，被裁掉的内容永远进不了视口 → 平移露背景；且 `ContinuousPages` 的 tile 直接作 item、横向左对齐，与 `horizontalLimit` 的「内容居中」钳制模型不符。
+  - 无动画：U-42 为保证提交语义把双击做成即时落位（去掉了原 260ms 补间），缺少「临时变换补间 → 提交」的过渡。
+- 修复（统一变换模型，捏合/双击动画/提交三态共用）：
+  - `ReaderZoomState` 新增纯函数 `absoluteScrollOffsetPx(firstVisibleIndex, firstVisibleOffsetPx, itemHeightsPx, contentPaddingPx)`：第一个可见 item 的内容起点 = contentPadding + 它之前所有 item 高度和；视口顶的内容坐标 = 该起点 − item.offset。`currentScrollY()` 改为调用它（`visibleItemsInfo` 为空时回退 0f）。
+  - LazyColumn 节点 `graphicsLayer` 只保留 `scaleX/scaleY = renderScale`（TransformOrigin.Center），删除 translation；新增 `tileTranslationX/Y = gestureOffset / renderScale`（父节点 scale 会把子平移放大 renderScale 倍，除以它后屏幕位移恰好等于 gestureOffset，窗口语义；idle 时 renderScale=1 与提交态连续）。平移 modifier 由调用方构造加在瓦片上（ContinuousPages 每瓦片、PagedPage 整 Column），`ContinuousPages` 的 item 内容改为 `Box(fillMaxWidth, TopCenter)` 包住 PageTile 使瓦片居中。graphicsLayer lambda 内读状态只更新 layer 属性、不触发重组。`updateGesture` 钳制数学不变。
+  - 双击动画：新增 `suspend fun animateToggleZoom(tap, viewport, scrollYPx, contentLayoutHeightPx, onCommit)`：先经 `computeCommit`（不动状态）算提交目标，再用 `Animatable` 从当前比率补间到目标比率（tween 250ms，FastOutSlowInEasing），每帧设 `gestureScale = scale*r` 并按锚点公式 `doubleTapWindowTranslation`（纯函数：v_x = tap.x − cx − (P_x − cx)·r，v_y = (tap.y − cy)(1−r)，P = tap − committedOffset；r=1 时等于提交态、r=r0 时等于提交后视觉，动画结束提交无跳变）更新临时偏移并钳制；结束后 `applyCommit` + 回调。`ZoomableCanvas` 持有动画 Job：`onDoubleTap` 启动动画并置 `pendingScroll`；`onTransformStart`/`onPan`（横向）/`onGestureEnd`/再次 `onDoubleTap` 先取消动画；被中断的动画不回弹，由后续手势从当前临时量直接衔接。捏合路径不加动画（跟手即动画）。`toggleZoomAt` 对外语义不变（现有测试依赖）。
+- 验证（真实执行）：
+  - `JAVA_HOME=<JDK17> ./gradlew.bat --no-daemon --max-workers=2 :feature:reader:compileDebugKotlin :feature:reader:compileDebugUnitTestKotlin :feature:reader:compileDebugAndroidTestKotlin :app:assembleDebug` — BUILD SUCCESSFUL。
+  - `JAVA_HOME=<JDK17> ./gradlew.bat --no-daemon --max-workers=2 :feature:reader:testDebugUnitTest --tests '*ReaderZoomStateTest'` — BUILD SUCCESSFUL，`ReaderZoomStateTest` 12/12（既有 8 项全部继续通过；新增 4 项：绝对滚动偏移含空列表/负索引防御、深滚动 1200f 双击锚定 2460f 并缩回 1200f 往返、tileTranslation idle=offsetX/0 与 r=2·gestureOffsetX=100 → 50 补偿、锚点公式 r∈{1,1.5,2} 映射回 tap 误差 <0.01 且 r=1 与提交态连续）。
+  - `:feature:reader:testDebugUnitTest` 全量 — BUILD SUCCESSFUL，4 个套件共 54 项 0 失败。
+  - `git diff --check` — 无空白错误；全部被改文件 `w/lf`。
+  - androidTest `ReaderScreenTest`（含 `zoomReplansAndDecodesTilesAtTheNewScale`、`doubleTapTogglesReaderZoom`）编译通过，未执行（真机由用户验收）。
+- 已知限制/风险：
+  - 提交后瓦片按新尺度重解码，重解码期间可见瓦片短暂显示加载指示（U-42 已知限制，未做旧位图过渡，本次未加重试或过渡）。
+  - 动画期间瓦片仍按提交尺度规划，放大动画结束提交时才重规划重解码；250ms 补间帧是 GPU 缩放。
+  - 双击快速连点时动画被新动画取代（无回弹），视觉从当前临时量继续，锚定取当前视觉。
+  - 未在真机走查双击动画手感、深滚动锚定、放大平移连续性；待用户验收。
+- 决策：瓦片级补偿平移与居中、绝对滚动锚定、双击动画=临时变换补间后提交，补记到 `docs/adr/0004-large-image-strategy.md`；版本升至 2.13.4（versionCode 2_013_004）。
+
 ## U-42 阅读器放大改为布局级缩放，修正固定区域/白屏/不加载（DONE）
 
 - 用户反馈：双击放大只放大固定的一块小区域；放大后平移超过边界整屏变白；放大后没有加载逻辑，只能缩小才能继续浏览。
@@ -661,7 +685,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.3（versionCode 2013003），对应 U-42；2.13.2 是上一个正式发布版本。
+- 应用版本：2.13.4（versionCode 2013004），对应 U-43；2.13.3 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。
