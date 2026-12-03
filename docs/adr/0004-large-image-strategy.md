@@ -249,3 +249,15 @@ WorkManager 2.12.0 的 `work-testing` 工件在当前镜像缺失，与工具链
 
 - 提交式缩放、纵向真实滚动、瓦片预算高度上限（第 10.2 节）全部不变；本次只修正锚定坐标系、平移施加位置与双击过渡。
 - 已知限制不变：提交后重解码期间可见瓦片短暂显示加载指示；双击补间帧为 GPU 缩放，结束时才按新尺度重规划重解码。
+
+### 11.3 双击缩放的原子提交与还原反向补间（2026-12-03，U-44）
+
+- 状态：Accepted；修正第 11.1 节第 3 条落地后的两个真机缺陷，第 10/11 节的提交式缩放与锚定模型不变。
+- 缺陷与根因：
+  1. **放大动画结束跳一下**：tween 结束后才 `applyCommit`，提交引发的瓦片重规划（item 高度变化）在下一帧重组才生效，`LaunchedEffect` 兜底滚动再晚一帧——中间渲染了一帧「新 scale + 旧滚动」的失效帧。
+  2. **还原过程两侧白条、结束闪一下**：还原 tween 把节点比率补到 0.5（`newScale/scale = 1/2`），r<1 时内容比视口窄，节点级缩放必然露出两侧背景；结束提交回 r=1 时瞬态清除，视觉再跳一次。
+- 修正内容：
+  1. **commit 拆 plan/apply（原子提交）**：`ReaderZoomState` 把提交解析拆为纯函数 plan（`computeCommit`/`planGestureCommit`/`planRestoreCommit`，返回 `ZoomCommitPlan(scale, offsetX, targetScrollYPx)`，不写状态）与 apply（`applyCommit`）。调用方先用**新 scale 预测** item 高度（布局与预测共用同一份 tile 规划纯函数 `planContinuousTilesPerPage`/`tileItemHeightsPxAt`，保证逐字节一致），把 `targetScrollYPx` 换算为 `(itemIndex, offsetInItem)` 后调用非阻塞的 `LazyListState.requestScrollToItem`（锚点在下一次 remeasure 应用），再 `applyCommit`——锚点请求与 scale 突变落在同一 dispatcher 回合，提交后的重组帧直接呈现正确位置，失效帧不再存在。`LaunchedEffect` 兜底保留作防御，锚点已匹配时跳过阻塞式 `scrollToItem`。捏合提交（`onGestureEnd`）与双击放大提交同规则。
+  2. **打断即原子 commit**：任何取消补间的手势入口（`onTransformStart`、横向 `onPan`、`onGestureEnd`）取消动画后先「plan（anchor = 新 centroid / 已跟踪 centroid）→ preScroll → apply」提交当前瞬态，再 `beginGesture()` 从刚提交的状态起步，无回跳。再次双击是例外：只取消动画、不中间提交（中间提交会让 `isZoomed` 读到中间 scale，二次双击反向翻转），新 tween 从当前瞬态续接；放大分支的锚点泛化为「从当前瞬态视觉反解被点内容点」（纯函数 `zoomWindowTranslation`：`v_x = tap.x − cx − anchorRelX·r`，`v_y = (tap.y − cy) − anchorRelY·r`；从静止起步时退化为 11.1 第 3 条的公式，起始帧与当前瞬态连续、结束帧与提交后视觉一致）。
+  3. **还原反向 tween**：还原改为「先 commit 后动画」——`planRestoreCommit`（newScale=1，offsetX 必为 0）→ preScroll → apply，同一帧设瞬态种子 `gestureScale = 旧scale`、`gestureOffsetX = 旧offsetX`、`gestureOffsetY = (tap.y − cy)(1 − 旧scale)`（此时 `renderScale = 旧scale`，瞬态视觉与提交前逐像素一致），tween 从 `r′ = 旧scale` 反向降到 1，每帧瞬态位移按纯函数 `restoreWindowTranslation`：`v_x(r′) = offsetX_old·(r′−1)/(oldScale−1)`，`v_y(r′) = (tap.y − cy)(1 − r′)`。种子帧与提交前逐像素一致；因 `|offsetX_old| ≤ w(oldScale−1)/2`，插值满足 `|v_x(r′)| ≤ w(r′−1)/2`，全程 r′≥1 无 letterbox；r′=1 时瞬态恰为恒等态，清除不可见。水平锚点随 r′→1 漂到自然适配位置（宽度自适应页无横向自由度，属预期）。
+- 与第 10/11 节的关系及已知限制：提交式缩放、绝对滚动锚定、瓦片级补偿平移全部不变；还原动画期间瓦片按已提交的 1x 布局渲染并 GPU 放大（1x 缓存命中，重解码在提交帧触发）；打断还原会原子提交中间 scale 并按其重规划重解码，属提交式缩放固有行为。

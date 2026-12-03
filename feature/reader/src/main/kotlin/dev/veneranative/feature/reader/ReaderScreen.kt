@@ -960,11 +960,12 @@ private fun ContinuousPages(
     val contentPaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
     val items = remember(state.pages, viewport, decoder, zoomState.scale) {
         state.pages.flatMap { page ->
-            val tiles = decoder?.plan(page, viewport, zoom = zoomState.scale, continuous = true)
-                ?: listOf(placeholderTile(page, viewport, continuous = true))
-            tiles.mapIndexed { index, tile -> TileItem(page, index, tile) }
+            planContinuousTilesPerPage(page, viewport, zoomState.scale, decoder)
+                .mapIndexed { index, tile -> TileItem(page, index, tile) }
         }
     }
+    // Same expression as the zoom prediction (tileItemHeightsPxAt), fed by the same planner, so
+    // predicted heights and recomposed heights are byte-identical (U-44 atomic commit).
     val itemHeightsPx = remember(items, tilePaddingPx) {
         items.map { it.tile.displayHeightPx + tilePaddingPx }
     }
@@ -973,6 +974,12 @@ private fun ContinuousPages(
     )
     val latestItems by rememberUpdatedState(items)
     val latestPages by rememberUpdatedState(state.pages)
+    val latestDecoder by rememberUpdatedState(decoder)
+    // U-44: heights predicted at the commit's scale, from the same planner the layout uses, so the
+    // pre-scroll anchor request matches the recomposed layout exactly.
+    val predictItemHeightsPx: (Float) -> List<Float> = { scale ->
+        tileItemHeightsPxAt(latestPages, viewport, scale, latestDecoder, tilePaddingPx)
+    }
     // SideEffect keeps the resolver's closure fresh every composition without restarting gestures.
     SideEffect {
         pageHitTester.resolve = { y ->
@@ -1090,6 +1097,7 @@ private fun ContinuousPages(
         listState = listState,
         itemHeightsPx = itemHeightsPx,
         contentPaddingPx = contentPaddingPx,
+        predictItemHeightsPx = predictItemHeightsPx,
         handler = doubleTapZoomHandler,
         register = true,
     ) {
@@ -1405,11 +1413,15 @@ private fun PagedPage(
     val tilePaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
     val contentPaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
     val tiles = remember(page, viewport, decoder, zoomState.scale) {
-        decoder?.plan(page, viewport, zoom = zoomState.scale, continuous = true)
-            ?: listOf(placeholderTile(page, viewport, continuous = true))
+        planContinuousTilesPerPage(page, viewport, zoomState.scale, decoder)
     }
-    val itemHeightsPx = remember(tiles, tilePaddingPx) {
-        listOf(tiles.sumOf { it.displayHeightPx.toLong() }.toFloat() + tilePaddingPx * tiles.size)
+    // Same helper the zoom prediction uses, so predicted heights and recomposed heights are
+    // byte-identical (U-44 atomic commit); summing the per-tile entries yields the one item's height.
+    val itemHeightsPx = remember(page, viewport, decoder, zoomState.scale, tilePaddingPx) {
+        listOf(tileItemHeightsPxAt(listOf(page), viewport, zoomState.scale, decoder, tilePaddingPx).sum())
+    }
+    val predictItemHeightsPx: (Float) -> List<Float> = { scale ->
+        listOf(tileItemHeightsPxAt(listOf(page), viewport, scale, decoder, tilePaddingPx).sum())
     }
     val listState = rememberLazyListState()
     val pageReady = page.sizeState == PageSizeState.Ready
@@ -1427,6 +1439,7 @@ private fun PagedPage(
         listState = listState,
         itemHeightsPx = itemHeightsPx,
         contentPaddingPx = contentPaddingPx,
+        predictItemHeightsPx = predictItemHeightsPx,
         handler = doubleTapZoomHandler,
         register = isCurrentPage,
     ) {
@@ -1464,8 +1477,11 @@ private fun PagedPage(
  * panning is a clamped translation applied on the tiles inside the scaled layer (the list clips to
  * its own bounds, so a node-level translation could only move the clipped window and expose the
  * background). A pinch or double-tap animation shows a transient [graphicsLayer] transform for
- * finger-following; on release the transform is committed and the list is scrolled so the content
- * point under the gesture centroid stays put.
+ * finger-following; the transform is committed atomically (U-44): the commit is planned against the
+ * current scroll, the list is pre-scrolled to the anchor with heights predicted at the plan's scale,
+ * and only then is the layout state mutated — the anchor request and the scale mutation land in the
+ * same frame, so no stale-scroll frame can jump the page. Gestures that interrupt a double-tap
+ * animation commit the interrupted transient first and continue from exactly what is on screen.
  */
 @Composable
 private fun ZoomableCanvas(
@@ -1474,6 +1490,7 @@ private fun ZoomableCanvas(
     listState: LazyListState,
     itemHeightsPx: List<Float>,
     contentPaddingPx: Float,
+    predictItemHeightsPx: (Float) -> List<Float>,
     handler: ReaderDoubleTapZoomHandler,
     register: Boolean,
     modifier: Modifier = Modifier,
@@ -1497,14 +1514,45 @@ private fun ZoomableCanvas(
         )
     }
 
-    // After a zoom commit the tiles are re-planned, so item heights change; re-anchor the scroll once
-    // the new heights are known so the tapped/pinched content point stays under the finger. The scale
-    // is also a key so the anchor still applies when heights happen to be unchanged.
+    // U-44: pre-scrolls the list to the commit's anchor using heights predicted at the *plan's*
+    // scale (not the current one). requestScrollToItem is non-blocking and applies its anchor on
+    // the next remeasure, so calling this before the scale mutation makes both land in one frame.
+    fun preScrollToAnchor(plan: ZoomCommitPlan) {
+        val (index, offset) = zoomScrollTarget(
+            absoluteOffsetPx = plan.targetScrollYPx,
+            itemHeightsPx = predictItemHeightsPx(plan.scale),
+            contentPaddingPx = contentPaddingPx,
+            viewportHeightPx = viewportHeightPx,
+        )
+        listState.requestScrollToItem(index, offset)
+    }
+
+    // U-44: atomically commits the transient transform left by a cancelled animation or an active
+    // pinch — plan against the current scroll, pre-scroll to the anchor, apply — so a gesture that
+    // interrupts an animation starts from exactly what is on screen, with no snap-back.
+    fun commitTransientToLayout(anchor: Offset) {
+        val plan = zoomState.planGestureCommit(anchor, viewport, currentScrollY())
+        if (plan != null) {
+            preScrollToAnchor(plan)
+            zoomState.applyCommit(plan)
+            pendingScroll = plan.targetScrollYPx
+        } else {
+            zoomState.applyPanOnlyCommit(viewport)
+        }
+    }
+
+    // Fallback re-anchor: after a zoom commit the tiles are re-planned, so item heights change;
+    // re-anchor the scroll once the new heights are known so the tapped/pinched content point stays
+    // under the finger. The atomic commit path above already anchored the scroll via
+    // requestScrollToItem with predicted heights, so this skips the blocking re-scroll when the
+    // anchor already matches (U-44); it only corrects when the prediction could not be applied.
     LaunchedEffect(itemHeightsPx, zoomState.scale) {
         val target = pendingScroll ?: return@LaunchedEffect
         pendingScroll = null
         val (index, offset) = zoomScrollTarget(target, itemHeightsPx, contentPaddingPx, viewportHeightPx)
-        listState.scrollToItem(index, offset)
+        val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+        val alreadyAnchored = first != null && first.index == index && abs(first.offset + offset) <= 1
+        if (!alreadyAnchored) listState.scrollToItem(index, offset)
     }
 
     SideEffect {
@@ -1519,6 +1567,9 @@ private fun ZoomableCanvas(
         handler.onTransformStart = { centroid ->
             zoomAnimationJob?.cancel()
             zoomAnimationJob = null
+            // U-44: commit any transient the cancelled animation left behind so the pinch starts
+            // from exactly what is on screen, then begin the gesture from that committed state.
+            commitTransientToLayout(centroid)
             gestureAnchor = centroid
             zoomState.beginGesture()
         }
@@ -1528,7 +1579,8 @@ private fun ZoomableCanvas(
         }
         handler.onDoubleTap = { tap ->
             // A re-tap while an animation still runs replaces it from the current transient values
-            // (no snap-back); the cancelled tween leaves the transient state exactly as rendered.
+            // (no snap-back). No intermediate commit: the toggle direction must be decided by the
+            // committed scale, so a re-tap mid-restore re-zooms in instead of bouncing.
             zoomAnimationJob?.cancel()
             zoomAnimationJob = animationScope.launch {
                 zoomState.animateToggleZoom(
@@ -1536,6 +1588,7 @@ private fun ZoomableCanvas(
                     viewport = viewport,
                     scrollYPx = currentScrollY(),
                     contentLayoutHeightPx = contentLayoutHeightPx,
+                    preScroll = { plan -> preScrollToAnchor(plan) },
                 ) { commit -> pendingScroll = commit.targetScrollYPx }
             }
         }
@@ -1547,6 +1600,8 @@ private fun ZoomableCanvas(
                 abs(pan.x) > abs(pan.y) -> {
                     zoomAnimationJob?.cancel()
                     zoomAnimationJob = null
+                    commitTransientToLayout(gestureAnchor)
+                    zoomState.beginGesture()
                     zoomState.panHorizontal(pan.x, viewport)
                     true
                 }
@@ -1556,7 +1611,7 @@ private fun ZoomableCanvas(
         handler.onGestureEnd = {
             zoomAnimationJob?.cancel()
             zoomAnimationJob = null
-            zoomState.commitGesture(gestureAnchor, viewport, currentScrollY())?.let { pendingScroll = it.targetScrollYPx }
+            commitTransientToLayout(gestureAnchor)
         }
     }
 
@@ -1877,6 +1932,37 @@ private fun placeholderTile(page: ComicPage, viewport: PageViewport, continuous:
         displayHeightPx = (page.heightPx * scale).roundToInt().coerceAtLeast(1),
     )
 }
+
+/**
+ * Plans the tiles of [page] at [scale] for continuous (vertical strip) reading.
+ *
+ * The single source of truth shared by the layout ([ContinuousPages] / [PagedPage]) and by the
+ * U-44 zoom prediction: predicted item heights must be byte-identical to the heights the
+ * recomposition will produce, or the pre-scroll anchor would land next to the target.
+ */
+internal fun planContinuousTilesPerPage(
+    page: ComicPage,
+    viewport: PageViewport,
+    scale: Float,
+    decoder: PageImageDecoder?,
+): List<PageTile> =
+    decoder?.plan(page, viewport, zoom = scale, continuous = true)
+        ?: listOf(placeholderTile(page, viewport, continuous = true))
+
+/**
+ * The laid-out heights of every tile item of [pages] at [scale] — tile display height plus its
+ * spacing — in list order. Paired with [planContinuousTilesPerPage]: the layout computes its items
+ * from the same planner, so prediction and recomposition agree exactly.
+ */
+internal fun tileItemHeightsPxAt(
+    pages: List<ComicPage>,
+    viewport: PageViewport,
+    scale: Float,
+    decoder: PageImageDecoder?,
+    tilePaddingPx: Float,
+): List<Float> =
+    pages.flatMap { page -> planContinuousTilesPerPage(page, viewport, scale, decoder) }
+        .map { it.displayHeightPx + tilePaddingPx }
 
 private const val PAGE_PREDECODE_RADIUS = 3
 private const val PAGE_PREDECODE_IDLE_MILLIS = 100L
