@@ -1,11 +1,13 @@
 package dev.veneranative.feature.reader
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -86,6 +88,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -114,6 +117,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -141,9 +145,20 @@ private class ReaderDoubleTapZoomHandler {
     var onDoubleTap: ((Offset) -> Unit)? = null
     var onTransformStart: ((Offset) -> Unit)? = null
     var onTransform: ((Offset, Float, Offset) -> Unit)? = null
-    var onDragStart: ((Offset, Offset) -> Boolean)? = null
-    var onHorizontalDrag: ((Float) -> Unit)? = null
+    var onPress: (() -> Unit)? = null
+    var onPanStart: ((Offset) -> ReaderPan?)? = null
     var onGestureEnd: (() -> Unit)? = null
+}
+
+private class ReaderPan {
+    val deltas = Channel<Offset>(Channel.UNLIMITED)
+    var releaseVelocityY = 0f
+        private set
+
+    fun finish(velocityY: Float) {
+        releaseVelocityY = velocityY
+        deltas.close()
+    }
 }
 
 /** Handles taps, pinch, and zoomed panning before child scrollables can claim the pointers. */
@@ -158,6 +173,7 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
         val singleTapSettleMillis = doubleTapWindowMillis + SINGLE_TAP_CALLBACK_GRACE_MILLIS
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            handler.onPress?.invoke()
             val firstTapCandidate = pendingTap?.takeIf { (position, releasedAt) ->
                 down.uptimeMillis - releasedAt in 0..singleTapSettleMillis &&
                     (down.position - position).getDistance() <= viewConfiguration.touchSlop
@@ -172,70 +188,85 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
             }
             var canceled = false
             var transforming = false
-            var panning = false
+            var pan: ReaderPan? = null
+            val velocity = VelocityTracker()
+            velocity.addPosition(down.uptimeMillis, down.position)
             var upPosition: Offset? = null
             var upTime = 0L
             var previousPositions = mapOf(down.id to down.position)
-            while (!canceled && upPosition == null) {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                val activePointers = event.changes.filter { it.pressed }
-                if (activePointers.size >= 2) {
-                    if (!transforming) {
-                        pendingTapJob?.cancel()
-                        pendingTapJob = null
-                        if (firstTapCandidate == null) pendingTap = null
-                        handler.onTransformStart?.invoke(averagePosition(activePointers.map { it.position }))
-                        transforming = true
-                    }
-                    val comparable = activePointers.filter { it.id in previousPositions }
-                    if (comparable.size >= 2) {
-                        val previous = comparable.map { previousPositions.getValue(it.id) }
-                        val current = comparable.map { it.position }
-                        val previousCentroid = averagePosition(previous)
-                        val currentCentroid = averagePosition(current)
-                        val previousSpan = averageDistance(previous, previousCentroid)
-                        val currentSpan = averageDistance(current, currentCentroid)
-                        val zoomFactor = if (previousSpan > 0f) currentSpan / previousSpan else 1f
-                        handler.onTransform?.invoke(currentCentroid, zoomFactor, currentCentroid - previousCentroid)
-                    }
-                    event.changes.forEach { it.consume() }
-                    previousPositions = activePointers.associate { it.id to it.position }
-                    continue
-                }
-                if (transforming) {
-                    event.changes.forEach { it.consume() }
-                    if (activePointers.isEmpty()) {
-                        handler.onGestureEnd?.invoke()
-                        canceled = true
-                    }
-                    previousPositions = activePointers.associate { it.id to it.position }
-                    continue
-                }
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (change.pressed) {
-                    val distance = change.position - down.position
-                    val length = distance.getDistance()
-                    if (!panning && length > viewConfiguration.touchSlop) {
-                        if (handler.onDragStart?.invoke(change.position, distance) != true) {
-                            canceled = true
-                            break
+            try {
+                while (!canceled && upPosition == null) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val activePointers = event.changes.filter { it.pressed }
+                    if (activePointers.size >= 2) {
+                        if (!transforming) {
+                            pan?.deltas?.cancel()
+                            pan = null
+                            pendingTapJob?.cancel()
+                            pendingTapJob = null
+                            if (firstTapCandidate == null) pendingTap = null
+                            handler.onTransformStart?.invoke(averagePosition(activePointers.map { it.position }))
+                            transforming = true
                         }
-                        panning = true
-                        val pastSlop = (length - viewConfiguration.touchSlop) / length
-                        handler.onHorizontalDrag?.invoke(distance.x * pastSlop)
-                    } else if (panning) {
-                        handler.onHorizontalDrag?.invoke(change.position.x - change.previousPosition.x)
+                        val comparable = activePointers.filter { it.id in previousPositions }
+                        if (comparable.size >= 2) {
+                            val previous = comparable.map { previousPositions.getValue(it.id) }
+                            val current = comparable.map { it.position }
+                            val previousCentroid = averagePosition(previous)
+                            val currentCentroid = averagePosition(current)
+                            val previousSpan = averageDistance(previous, previousCentroid)
+                            val currentSpan = averageDistance(current, currentCentroid)
+                            val zoomFactor = if (previousSpan > 0f) currentSpan / previousSpan else 1f
+                            handler.onTransform?.invoke(currentCentroid, zoomFactor, currentCentroid - previousCentroid)
+                        }
+                        event.changes.forEach { it.consume() }
+                        previousPositions = activePointers.associate { it.id to it.position }
+                        continue
                     }
-                    if (panning) change.consume()
+                    if (transforming) {
+                        event.changes.forEach { it.consume() }
+                        if (activePointers.isEmpty()) {
+                            handler.onGestureEnd?.invoke()
+                            canceled = true
+                        }
+                        previousPositions = activePointers.associate { it.id to it.position }
+                        continue
+                    }
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    velocity.addPosition(change.uptimeMillis, change.position)
+                    if (!change.pressed) {
+                        val maxVelocity = viewConfiguration.maximumFlingVelocity
+                        pan?.finish(velocity.calculateVelocity().y.coerceIn(-maxVelocity, maxVelocity))
+                        canceled = pan != null
+                        pan = null
+                        upPosition = change.position
+                        upTime = change.uptimeMillis
+                    } else {
+                        val activePan = pan
+                        if (activePan != null) {
+                            activePan.deltas.trySend(change.position - change.previousPosition)
+                            change.consume()
+                        } else {
+                            val distance = change.position - down.position
+                            val length = distance.getDistance()
+                            if (length > viewConfiguration.touchSlop) {
+                                val startedPan = handler.onPanStart?.invoke(change.position)
+                                if (startedPan == null) {
+                                    canceled = true
+                                    break
+                                }
+                                pan = startedPan
+                                val pastSlop = (length - viewConfiguration.touchSlop) / length
+                                startedPan.deltas.trySend(distance * pastSlop)
+                                change.consume()
+                            }
+                        }
+                        previousPositions = mapOf(down.id to change.position)
+                    }
                 }
-                if (!change.pressed) {
-                    upPosition = change.position
-                    upTime = change.uptimeMillis
-                } else {
-                    previousPositions = mapOf(down.id to change.position)
-                }
+            } finally {
+                pan?.deltas?.cancel()
             }
-            if (panning) canceled = true
             val releasedAt = upPosition
             if (!canceled && releasedAt != null) {
                 val previousTap = pendingTap
@@ -1431,6 +1462,8 @@ private fun ZoomableCanvas(
 ) {
     var gestureAnchor by remember { mutableStateOf(Offset.Zero) }
     var zoomJob by remember { mutableStateOf<Job?>(null) }
+    var panJob by remember { mutableStateOf<Job?>(null) }
+    val flingBehavior = ScrollableDefaults.flingBehavior()
     val requestedScroll = remember(listState) { RequestedZoomScroll() }
     val canvas = remember(listState) { Any() }
     val animationScope = rememberCoroutineScope()
@@ -1508,11 +1541,12 @@ private fun ZoomableCanvas(
                 handler.onDoubleTap = null
                 handler.onTransformStart = null
                 handler.onTransform = null
-                handler.onDragStart = null
-                handler.onHorizontalDrag = null
+                handler.onPress = null
+                handler.onPanStart = null
                 handler.onGestureEnd = null
             }
             if (register) {
+                panJob?.cancel()
                 zoomJob?.cancel()
                 zoomState.cancelGesture()
             }
@@ -1521,7 +1555,9 @@ private fun ZoomableCanvas(
     SideEffect {
         if (!register) return@SideEffect
         handler.canvas = canvas
+        handler.onPress = { panJob?.cancel() }
         handler.onTransformStart = { centroid ->
+            panJob?.cancel()
             zoomJob?.cancel()
             gestureAnchor = centroid
         }
@@ -1555,13 +1591,32 @@ private fun ZoomableCanvas(
                 )
             }
         }
-        handler.onDragStart = { position, distance ->
-            // Release a pending zoom before the child list sees the first drag event.
+        handler.onPanStart = startPan@{ position ->
+            // Release a pending zoom before taking ownership of the drag.
             zoomJob?.cancel()
             if (zoomState.isGesturing) applyGesture(planGesture(position))
-            zoomState.isZoomed && abs(distance.x) > abs(distance.y)
+            if (!zoomState.isZoomed) return@startPan null
+
+            val pan = ReaderPan()
+            panJob = animationScope.launch {
+                try {
+                    listState.scroll(MutatePriority.UserInput) {
+                        for (delta in pan.deltas) {
+                            zoomState.panHorizontal(delta.x, viewport)
+                            scrollBy(-delta.y)
+                        }
+                    }
+                    if (pan.releaseVelocityY != 0f) {
+                        listState.scroll {
+                            with(flingBehavior) { performFling(-pan.releaseVelocityY) }
+                        }
+                    }
+                } finally {
+                    pan.deltas.cancel()
+                }
+            }
+            pan
         }
-        handler.onHorizontalDrag = { deltaX -> zoomState.panHorizontal(deltaX, viewport) }
         handler.onGestureEnd = {
             launchZoom {
                 val plan = planGesture(gestureAnchor)
@@ -1584,6 +1639,7 @@ private fun ZoomableCanvas(
                 }
                 .testTag(if (zoomState.isZoomed) "reader-zoomed" else "reader-not-zoomed"),
             contentPadding = PaddingValues(vertical = 8.dp),
+            flingBehavior = flingBehavior,
             content = content,
         )
     }

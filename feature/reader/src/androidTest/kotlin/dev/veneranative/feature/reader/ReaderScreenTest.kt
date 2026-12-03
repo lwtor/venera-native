@@ -207,7 +207,7 @@ class ReaderScreenTest {
     }
 
     @Test
-    fun zoomedHorizontalDragContinuesAfterAVerticalWobble() {
+    fun zoomedDragMovesBothAxesAfterAVerticalStart() {
         composeRule.setContent {
             ReaderScreen(
                 state = ReaderUiState(pages = pages, status = ReaderStatus.Ready),
@@ -224,17 +224,21 @@ class ReaderScreenTest {
             up()
         }
         val label = composeRule.onNodeWithText("第 1 页")
-        val originalX = label.getBoundsInRoot().left
+        val before = label.getBoundsInRoot()
         val bounds = canvas.getBoundsInRoot()
         val canvasWidth = bounds.right - bounds.left
+        val canvasHeight = bounds.bottom - bounds.top
         canvas.performTouchInput {
             down(center)
-            moveBy(pointerId = 0, delta = Offset(width * 0.14f, 0f))
-            moveBy(pointerId = 0, delta = Offset(width * 0.03f, height * 0.12f))
-            moveBy(pointerId = 0, delta = Offset(width * 0.14f, 0f))
+            moveBy(pointerId = 0, delta = Offset(width * 0.10f, -height * 0.12f))
+            moveBy(pointerId = 0, delta = Offset(width * 0.15f, -height * 0.04f))
+            advanceEventTime(180)
+            moveBy(pointerId = 0, delta = Offset.Zero)
             up()
         }
-        assertTrue(label.getBoundsInRoot().left - originalX > canvasWidth * 0.20f)
+        val after = label.getBoundsInRoot()
+        assertTrue(after.left - before.left > canvasWidth * 0.15f)
+        assertTrue(before.top - after.top > canvasHeight * 0.10f)
     }
 
     @Test
