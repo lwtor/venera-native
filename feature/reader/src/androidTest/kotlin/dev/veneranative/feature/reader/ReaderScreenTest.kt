@@ -207,6 +207,68 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun zoomedHorizontalDragContinuesAfterAVerticalWobble() {
+        composeRule.setContent {
+            ReaderScreen(
+                state = ReaderUiState(pages = pages, status = ReaderStatus.Ready),
+                onAction = {},
+                onBack = {},
+            )
+        }
+        val canvas = composeRule.onNodeWithTag("reader-canvas")
+        canvas.performTouchInput {
+            down(center)
+            up()
+            advanceEventTime(80)
+            down(center)
+            up()
+        }
+        val label = composeRule.onNodeWithText("第 1 页")
+        val originalX = label.getBoundsInRoot().left
+        val bounds = canvas.getBoundsInRoot()
+        val canvasWidth = bounds.right - bounds.left
+        canvas.performTouchInput {
+            down(center)
+            moveBy(pointerId = 0, delta = Offset(width * 0.14f, 0f))
+            moveBy(pointerId = 0, delta = Offset(width * 0.03f, height * 0.12f))
+            moveBy(pointerId = 0, delta = Offset(width * 0.14f, 0f))
+            up()
+        }
+        assertTrue(label.getBoundsInRoot().left - originalX > canvasWidth * 0.20f)
+    }
+
+    @Test
+    fun delayedProgressDoesNotScrollZoomedCanvasButExplicitJumpDoes() {
+        val state = mutableStateOf(ReaderUiState(
+            pages = List(3) { index ->
+                ComicPage(index, "test://zoom-progress/$index", widthPx = 1080, heightPx = 1920)
+            },
+            currentPageIndex = 2,
+            currentChapterPageCount = 3,
+            status = ReaderStatus.Ready,
+        ))
+        composeRule.setContent {
+            ReaderScreen(state = state.value, onAction = {}, onBack = {})
+        }
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            up()
+            advanceEventTime(80)
+            down(center)
+            up()
+        }
+        composeRule.onNodeWithTag("reader-zoomed").assertIsDisplayed()
+
+        composeRule.runOnIdle { state.value = state.value.copy(currentPageIndex = 0) }
+        composeRule.onNodeWithText("第 3 页").assertIsDisplayed()
+
+        composeRule.runOnIdle {
+            state.value = state.value.copy(pageJump = ReaderPageJump(index = 0, generation = 1))
+        }
+        composeRule.onNodeWithText("第 1 页").assertIsDisplayed()
+    }
+
+    @Test
     fun pinchZoomIsAppliedByReaderCanvasWithoutScrolling() {
         composeRule.setContent {
             ReaderScreen(
@@ -538,7 +600,7 @@ class ReaderScreenTest {
         assertTrue((0..2).all { "test://$it" in warmedPaths })
         assertTrue((4..6).all { "test://$it" in warmedPaths })
         assertTrue("the visible page is decoded by its normal tile", "test://3" !in warmedPaths)
-        assertTrue("paged predecode must use the same tiling mode as visible pages", plannedModes.isNotEmpty() && plannedModes.all { !it })
+        assertTrue("paged predecode must use the same tiling mode as visible pages", plannedModes.isNotEmpty() && plannedModes.all { it })
     }
 
     @Test

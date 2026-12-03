@@ -117,6 +117,26 @@ class ReaderViewModelTest {
     }
 
     @Test
+    fun `scroll progress does not create or overwrite an explicit page jump`() = runTest(dispatcher) {
+        val provider = object : PageProvider {
+            override suspend fun loadChapter(chapter: ChapterRef): ChapterContent =
+                ChapterContent("Chapter", List(3) { ComicPage(it, "page-$it", 100, 100) })
+        }
+        val viewModel = ReaderViewModel(chapterKey, provider)
+        advanceUntilIdle()
+
+        viewModel.onAction(ReaderAction.PageShown(1))
+        assertEquals(1, viewModel.state.value.currentPageIndex)
+        assertEquals(null, viewModel.state.value.pageJump)
+
+        viewModel.onAction(ReaderAction.SeekPage(2))
+        val jump = viewModel.state.value.pageJump
+        assertEquals(2, jump?.index)
+        viewModel.onAction(ReaderAction.PageShown(1))
+        assertEquals(jump, viewModel.state.value.pageJump)
+    }
+
+    @Test
     fun `page numbers stay chapter local after another chapter is appended`() = runTest(dispatcher) {
         val next = ChapterRef.Remote(chapterKey.copy(remoteId = RemoteChapterId("chapter-2")))
         val provider = object : PageProvider {

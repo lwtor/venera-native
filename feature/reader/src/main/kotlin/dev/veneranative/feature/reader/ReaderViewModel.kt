@@ -203,7 +203,7 @@ class ReaderViewModel(
         }
     }
 
-    private fun showPage(index: Int) {
+    private fun showPage(index: Int, jump: Boolean = false) {
         val pages = _state.value.pages
         if (pages.isEmpty()) return
         val target = index.coerceIn(0, pages.lastIndex)
@@ -217,6 +217,7 @@ class ReaderViewModel(
         _state.update { current ->
             current.copy(
                 currentPageIndex = target,
+                pageJump = if (jump) current.jumpTo(target) else current.pageJump,
                 chapterTitle = segment?.content?.title ?: current.chapterTitle,
                 currentChapterStartIndex = segment?.startPageIndex ?: current.currentChapterStartIndex,
                 currentChapterPageCount = segment?.displayPageCount ?: current.currentChapterPageCount,
@@ -249,14 +250,14 @@ class ReaderViewModel(
     private fun seekPage(chapterPageIndex: Int) {
         val state = _state.value
         if (state.currentChapterPageCount == 0) return
-        showPage(state.currentChapterStartIndex + chapterPageIndex.coerceIn(0, state.currentChapterPageCount - 1))
+        showPage(state.currentChapterStartIndex + chapterPageIndex.coerceIn(0, state.currentChapterPageCount - 1), jump = true)
     }
 
     private fun navigateNextChapter() {
         val current = _state.value
         val loadedStart = current.nextChapterStartIndex
         if (loadedStart != null) {
-            showPage(loadedStart)
+            showPage(loadedStart, jump = true)
             return
         }
         if (current.nextChapter == null) {
@@ -307,6 +308,7 @@ class ReaderViewModel(
                     current.copy(
                         pages = current.pages + appended,
                         currentPageIndex = if (navigateAfterLoad) startIndex else current.currentPageIndex,
+                        pageJump = if (navigateAfterLoad) current.jumpTo(startIndex) else current.pageJump,
                         currentChapterStartIndex = if (navigateAfterLoad) startIndex else current.currentChapterStartIndex,
                         currentChapterPageCount = if (navigateAfterLoad) displayPages.size else current.currentChapterPageCount,
                         chapterPageRanges = chapterPageRanges(),
@@ -343,7 +345,7 @@ class ReaderViewModel(
         if (previousRef in loadedChapters) {
             if (preserveVisiblePage) return
             val segment = chapters.firstOrNull { it.chapter == previousRef } ?: return
-            showPage(segment.startPageIndex + (segment.displayPageCount - 1))
+            showPage(segment.startPageIndex + segment.displayPageCount - 1, jump = true)
             return
         }
         if (previousChapterLoadJob?.isActive == true) return
@@ -377,6 +379,7 @@ class ReaderViewModel(
                     current.copy(
                         pages = displayPages.mapIndexed { index, page -> page.copy(index = index) } + shiftedPages,
                         currentPageIndex = if (preserveVisiblePage) current.currentPageIndex + count else count - 1,
+                        pageJump = if (preserveVisiblePage) current.pageJump else current.jumpTo(count - 1),
                         currentChapterStartIndex = if (preserveVisiblePage) preservedSegmentStart else 0,
                         currentChapterPageCount = if (preserveVisiblePage) current.currentChapterPageCount else count,
                         chapterPageRanges = chapterPageRanges(),
@@ -598,6 +601,7 @@ class ReaderViewModel(
             current.copy(
                 pages = pages,
                 currentPageIndex = pageIndex,
+                pageJump = current.jumpTo(pageIndex),
                 currentChapterStartIndex = starts[target],
                 currentChapterPageCount = displays[target].size,
                 chapterPageRanges = chapterPageRanges(),

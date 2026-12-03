@@ -58,7 +58,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -117,7 +116,6 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
@@ -139,10 +137,12 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 
 private class ReaderDoubleTapZoomHandler {
+    var canvas: Any? = null
     var onDoubleTap: ((Offset) -> Unit)? = null
     var onTransformStart: ((Offset) -> Unit)? = null
     var onTransform: ((Offset, Float, Offset) -> Unit)? = null
-    var onPan: ((Offset, Offset) -> Boolean)? = null
+    var onDragStart: ((Offset, Offset) -> Boolean)? = null
+    var onHorizontalDrag: ((Float) -> Unit)? = null
     var onGestureEnd: (() -> Unit)? = null
 }
 
@@ -173,7 +173,6 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
             var canceled = false
             var transforming = false
             var panning = false
-            var lastPosition = down.position
             var upPosition: Offset? = null
             var upTime = 0L
             var previousPositions = mapOf(down.id to down.position)
@@ -213,24 +212,21 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
                     continue
                 }
                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                val delta = change.position - lastPosition
-                val distanceFromDown = change.position - down.position
-                if (change.pressed && (panning || distanceFromDown.getDistance() > viewConfiguration.touchSlop)) {
-                    if (handler.onPan?.invoke(change.position, if (panning) delta else distanceFromDown) == true) {
+                if (change.pressed) {
+                    val distance = change.position - down.position
+                    val length = distance.getDistance()
+                    if (!panning && length > viewConfiguration.touchSlop) {
+                        if (handler.onDragStart?.invoke(change.position, distance) != true) {
+                            canceled = true
+                            break
+                        }
                         panning = true
-                        change.consume()
-                        lastPosition = change.position
-                        previousPositions = mapOf(down.id to change.position)
-                        continue
+                        val pastSlop = (length - viewConfiguration.touchSlop) / length
+                        handler.onHorizontalDrag?.invoke(distance.x * pastSlop)
+                    } else if (panning) {
+                        handler.onHorizontalDrag?.invoke(change.position.x - change.previousPosition.x)
                     }
-                    canceled = true
-                    break
-                }
-                if (panning && change.pressed) {
-                    change.consume()
-                    lastPosition = change.position
-                    previousPositions = mapOf(down.id to change.position)
-                    continue
+                    if (panning) change.consume()
                 }
                 if (!change.pressed) {
                     upPosition = change.position
@@ -239,10 +235,7 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
                     previousPositions = mapOf(down.id to change.position)
                 }
             }
-            if (panning) {
-                handler.onGestureEnd?.invoke()
-                canceled = true
-            }
+            if (panning) canceled = true
             val releasedAt = upPosition
             if (!canceled && releasedAt != null) {
                 val previousTap = pendingTap
@@ -969,7 +962,8 @@ private fun ContinuousPages(
         initialFirstVisibleItemIndex = items.indexOfFirst { it.page.index == state.currentPageIndex }.coerceAtLeast(0),
     )
     val latestItems by rememberUpdatedState(items)
-    val latestPages by rememberUpdatedState(state.pages)
+    val latestJump by rememberUpdatedState(state.pageJump)
+    var appliedJump by remember(listState) { mutableStateOf(state.pageJump) }
     // SideEffect keeps the resolver's closure fresh every composition without restarting gestures.
     SideEffect {
         pageHitTester.resolve = { y ->
@@ -992,39 +986,33 @@ private fun ContinuousPages(
     DisposableEffect(pageHitTester) {
         onDispose { pageHitTester.resolve = null }
     }
-    LaunchedEffect(listState, items) {
+    LaunchedEffect(listState) {
         var userScrollStarted = false
         snapshotFlow {
-            listOf(
-                listState.firstVisibleItemIndex,
-                if (listState.isScrollInProgress) 1 else 0,
-                if (listState.layoutInfo.visibleItemsInfo.isNotEmpty()) 1 else 0,
-                if (listState.canScrollBackward) 1 else 0,
-            )
-        }.distinctUntilChanged().collect { values ->
-            val first = values[0]
-            val scrolling = values[1] == 1
-            val hasVisibleItems = values[2] == 1
-            val canScrollBackward = values[3] == 1
-            if (scrolling) userScrollStarted = true
-            // Layout may clamp the restored last page below a taller previous page. Only an
-            // actual user scroll may replace the progress restored by ReaderViewModel.
-            if (!userScrollStarted || !hasVisibleItems) return@collect
-            if (first == 0 && !canScrollBackward) onChapterStartReached()
-            val page = if (!listState.canScrollForward && first > 0) {
-                items.lastOrNull()?.page?.index
-            } else {
-                items.getOrNull(first)?.page?.index
+            val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+            val item = first?.let { latestItems.getOrNull(it.index) }
+            val page = when {
+                first == null || item == null || first.key != stableTileKey(item) -> null
+                !listState.canScrollForward && listState.firstVisibleItemIndex > 0 -> latestItems.lastOrNull()?.page?.index
+                else -> latestItems.getOrNull(listState.firstVisibleItemIndex)?.page?.index
             }
-            page?.let { onAction(ReaderAction.PageShown(it)) }
+            Triple(page.takeIf { latestJump == appliedJump }, listState.isScrollInProgress, listState.canScrollBackward)
+        }.collect { (page, scrolling, canScrollBackward) ->
+            if (scrolling) userScrollStarted = true
+            // Keep restored progress until the user starts moving the list.
+            if (!userScrollStarted || page == null) return@collect
+            if (!canScrollBackward) onChapterStartReached()
+            onAction(ReaderAction.PageShown(page))
         }
     }
-    LaunchedEffect(state.currentPageIndex) {
-        val targetItem = items.indexOfFirst { it.page.index == state.currentPageIndex }.coerceAtLeast(0)
-        val targetPageIsVisible = listState.layoutInfo.visibleItemsInfo.any { visible ->
-            items.getOrNull(visible.index)?.page?.index == state.currentPageIndex
+    LaunchedEffect(state.pageJump) {
+        val jump = state.pageJump ?: return@LaunchedEffect
+        if (jump == appliedJump) return@LaunchedEffect
+        val targetItem = items.indexOfFirst { it.page.index == jump.index }
+        if (targetItem >= 0 && listState.layoutInfo.visibleItemsInfo.none { items.getOrNull(it.index)?.page?.index == jump.index }) {
+            listState.scrollToItem(targetItem)
         }
-        if (!targetPageIsVisible) listState.scrollToItem(targetItem)
+        appliedJump = jump
     }
     val lastPageReady = state.pages.lastOrNull()?.sizeState == PageSizeState.Ready
     LaunchedEffect(listState, items.size, lastPageReady) {
@@ -1035,49 +1023,29 @@ private fun ContinuousPages(
                 lastPageReady
         }.distinctUntilChanged().collect(onChapterEndChange)
     }
-    LaunchedEffect(listState, viewport, decoder, zoomState.scale) {
+    LaunchedEffect(listState, decoder, zoomState.scale) {
         if (decoder == null) return@LaunchedEffect
-        val jobs = mutableMapOf<Int, Pair<ComicPage, Job>>()
-        val completed = mutableMapOf<Int, ComicPage>()
         snapshotFlow {
-            latestItems.getOrNull(listState.firstVisibleItemIndex)?.page?.index to latestPages
-        }.collect { (index, pages) ->
-            if (index == null) return@collect
-            val nearby = (-PAGE_PREDECODE_RADIUS..PAGE_PREDECODE_RADIUS)
-                .map { index + it }
-                .filter { it in pages.indices }
-                .toSet()
-            jobs.toMap().forEach { (pageIndex, scheduled) ->
-                if (pageIndex !in nearby || pages[pageIndex] != scheduled.first) {
-                    scheduled.second.cancel()
-                    jobs.remove(pageIndex)
-                }
+            val visible = listState.layoutInfo.visibleItemsInfo
+            if (listState.isScrollInProgress || visible.isEmpty()) {
+                emptyList()
+            } else {
+                listOfNotNull(
+                    latestItems.getOrNull(visible.last().index + 1),
+                    latestItems.getOrNull(visible.first().index - 1),
+                ).filter { it.page.sizeState == PageSizeState.Ready }
             }
-            completed.entries.removeAll { (pageIndex, page) -> pageIndex !in nearby || pages[pageIndex] != page }
-            nearby.filter { it != index }
-                .sortedWith(
-                    compareBy<Int> { if (it == index + 1) 0 else 1 }
-                        .thenBy { (it - index).let { distance -> if (distance < 0) -distance else distance } },
-                )
-                .forEach { pageIndex ->
-                val page = pages[pageIndex]
-                if (page.sizeState != PageSizeState.Ready || completed[pageIndex] == page || jobs[pageIndex]?.first == page) {
-                    return@forEach
+        }.collectLatest { neighbors ->
+            if (neighbors.isEmpty()) return@collectLatest
+            delay(PAGE_PREDECODE_IDLE_MILLIS)
+            for (tile in neighbors) {
+                try {
+                    decoder.predecode(decodeRequestFor(tile.page, tile.tile))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Visible page loading retains its regular retry path.
                 }
-                val job = launch {
-                    try {
-                        delay(PAGE_PREDECODE_IDLE_MILLIS)
-                        predecodePage(page, viewport, decoder, continuous = true, zoom = zoomState.scale)
-                        completed[pageIndex] = page
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Visible page loading retains its regular retry path.
-                    } finally {
-                        if (jobs[pageIndex]?.first == page) jobs.remove(pageIndex)
-                    }
-                }
-                jobs[pageIndex] = page to job
             }
         }
     }
@@ -1128,6 +1096,8 @@ private fun SinglePagePager(
         pageCount = { state.pageCount },
     )
     val latestPages by rememberUpdatedState(state.pages)
+    val latestJump by rememberUpdatedState(state.pageJump)
+    var appliedJump by remember(pagerState) { mutableStateOf(state.pageJump) }
     // Paged mode shows exactly one page per screen, so the visible page is the touched page.
     SideEffect {
         pageHitTester.resolve = { state.pages.getOrNull(state.currentPageIndex)?.sourceIndex }
@@ -1136,8 +1106,8 @@ private fun SinglePagePager(
         onDispose { pageHitTester.resolve = null }
     }
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.currentPage }
-            .collect { page -> if (page in state.pages.indices) onAction(ReaderAction.PageShown(page)) }
+        snapshotFlow { pagerState.currentPage.takeIf { latestJump == appliedJump && it in latestPages.indices } }
+            .collect { page -> page?.let { onAction(ReaderAction.PageShown(it)) } }
     }
     LaunchedEffect(pagerState) {
         var userSwipeStarted = false
@@ -1148,10 +1118,13 @@ private fun SinglePagePager(
                 else if (userSwipeStarted && page == 0) onChapterStartReached()
             }
     }
-    LaunchedEffect(state.currentPageIndex) {
-        if (state.currentPageIndex in 0 until pagerState.pageCount && pagerState.currentPage != state.currentPageIndex) {
-            pagerState.animateScrollToPage(state.currentPageIndex)
+    LaunchedEffect(state.pageJump) {
+        val jump = state.pageJump ?: return@LaunchedEffect
+        if (jump == appliedJump) return@LaunchedEffect
+        if (jump.index in 0 until pagerState.pageCount && pagerState.currentPage != jump.index) {
+            pagerState.animateScrollToPage(jump.index)
         }
+        appliedJump = jump
     }
     LaunchedEffect(pagerState.currentPage) { onChapterEndChange(false) }
     LaunchedEffect(pagerState, viewport, decoder) {
@@ -1183,7 +1156,7 @@ private fun SinglePagePager(
                     }
                     val job = launch {
                         try {
-                            predecodePage(page, viewport, decoder, continuous = false)
+                            predecodePage(page, viewport, decoder, continuous = true)
                             completed[index] = page
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -1197,10 +1170,20 @@ private fun SinglePagePager(
                 }
             }
     }
+    val pageKeys = remember(state.pages) {
+        val occurrences = mutableMapOf<String, Int>()
+        state.pages.map { page ->
+            val identity = "${readerPageKey(page)}|${page.sourceIndex}"
+            val occurrence = occurrences.getOrDefault(identity, 0)
+            occurrences[identity] = occurrence + 1
+            "$identity|$occurrence"
+        }
+    }
     HorizontalPager(
         state = pagerState,
         modifier = Modifier.fillMaxSize(),
         reverseLayout = state.direction == ReadingDirection.RightToLeft,
+        key = { index -> pageKeys[index] },
     ) { index ->
         PagedPage(
             page = state.pages[index],
@@ -1396,7 +1379,7 @@ private fun PagedPage(
     doubleTapZoomHandler: ReaderDoubleTapZoomHandler,
 ) {
     val zoomState = rememberReaderZoomState()
-    val layouts = rememberZoomLayouts(listOf(page), viewport, decoder, paged = true)
+    val layouts = rememberZoomLayouts(listOf(page), viewport, decoder)
     val tiles = layouts.at(zoomState.scale).items
     val listState = rememberLazyListState()
     val pageReady = page.sizeState == PageSizeState.Ready
@@ -1417,25 +1400,18 @@ private fun PagedPage(
         handler = doubleTapZoomHandler,
         register = isCurrentPage,
     ) {
-        item(key = page.imageRef) {
-            // Apply horizontal pan to the entire page inside the clipped list layer.
-            val tilePanModifier = Modifier.graphicsLayer {
-                translationX = zoomState.tileTranslationX
-            }
-            Column(
-                modifier = tilePanModifier
-                    .fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                tiles.forEach { tile ->
-                    PageTile(
-                        item = tile,
-                        pageNumber = pageNumber,
-                        decoder = decoder,
-                        onRetry = onRetry,
-                        modifier = Modifier.zoomPagePadding(tile),
-                    )
-                }
+        val tilePanModifier = Modifier.graphicsLayer {
+            translationX = zoomState.tileTranslationX
+        }
+        items(tiles, key = { stableTileKey(it) }) { tile ->
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                PageTile(
+                    item = tile,
+                    pageNumber = pageNumber,
+                    decoder = decoder,
+                    onRetry = onRetry,
+                    modifier = tilePanModifier.zoomPagePadding(tile),
+                )
             }
         }
     }
@@ -1455,14 +1431,10 @@ private fun ZoomableCanvas(
 ) {
     var gestureAnchor by remember { mutableStateOf(Offset.Zero) }
     var zoomJob by remember { mutableStateOf<Job?>(null) }
-    var pinching by remember { mutableStateOf(false) }
-    var zooming by remember { mutableStateOf(false) }
     val requestedScroll = remember(listState) { RequestedZoomScroll() }
+    val canvas = remember(listState) { Any() }
     val animationScope = rememberCoroutineScope()
     val viewportHeight = viewport.heightPx.toFloat()
-    val canScroll by remember(zoomState) {
-        derivedStateOf { !pinching && !zooming && !zoomState.isGesturing }
-    }
     val currentLayouts by rememberUpdatedState(layouts)
 
     fun currentScrollY(): Float {
@@ -1493,7 +1465,7 @@ private fun ZoomableCanvas(
         if (decoder == null) return emptyList()
         val layout = currentLayouts.at(plan.scale)
         val window = tileItemsInOffsetWindow(
-            plan.targetScrollYPx, viewportHeight, layout.tileHeights, layout.strip.contentPaddingPx,
+            plan.targetScrollYPx, viewportHeight, layout.strip.itemHeights, layout.strip.contentPaddingPx,
         )
         return window.mapNotNull { index ->
             val item = layout.items[index]
@@ -1524,35 +1496,33 @@ private fun ZoomableCanvas(
         }
     }
 
-    fun cancelZoom() {
+    fun launchZoom(block: suspend CoroutineScope.() -> Unit) {
         zoomJob?.cancel()
-        zooming = false
+        zoomJob = animationScope.launch(block = block)
     }
 
-    fun launchZoom(block: suspend CoroutineScope.() -> Unit) {
-        cancelZoom()
-        zooming = true
-        zoomJob = animationScope.launch {
-            try {
-                block()
-            } finally {
-                if (isActive) zooming = false
+    DisposableEffect(handler, register, canvas) {
+        onDispose {
+            if (handler.canvas === canvas) {
+                handler.canvas = null
+                handler.onDoubleTap = null
+                handler.onTransformStart = null
+                handler.onTransform = null
+                handler.onDragStart = null
+                handler.onHorizontalDrag = null
+                handler.onGestureEnd = null
+            }
+            if (register) {
+                zoomJob?.cancel()
+                zoomState.cancelGesture()
             }
         }
     }
-
     SideEffect {
-        if (!register) {
-            handler.onDoubleTap = null
-            handler.onTransformStart = null
-            handler.onTransform = null
-            handler.onPan = null
-            handler.onGestureEnd = null
-            return@SideEffect
-        }
+        if (!register) return@SideEffect
+        handler.canvas = canvas
         handler.onTransformStart = { centroid ->
-            cancelZoom()
-            pinching = true
+            zoomJob?.cancel()
             gestureAnchor = centroid
         }
         handler.onTransform = { centroid, factor, pan ->
@@ -1585,24 +1555,18 @@ private fun ZoomableCanvas(
                 )
             }
         }
-        handler.onPan = { position, pan ->
-            if (!zoomState.isZoomed || abs(pan.x) <= abs(pan.y)) {
-                false
-            } else {
-                cancelZoom()
-                if (zoomState.isGesturing) applyGesture(planGesture(position))
-                zoomState.panHorizontal(pan.x, viewport)
-                true
-            }
+        handler.onDragStart = { position, distance ->
+            // Release a pending zoom before the child list sees the first drag event.
+            zoomJob?.cancel()
+            if (zoomState.isGesturing) applyGesture(planGesture(position))
+            zoomState.isZoomed && abs(distance.x) > abs(distance.y)
         }
+        handler.onHorizontalDrag = { deltaX -> zoomState.panHorizontal(deltaX, viewport) }
         handler.onGestureEnd = {
-            if (pinching) {
-                pinching = false
-                launchZoom {
-                    val plan = planGesture(gestureAnchor)
-                    if (plan != null) prefetch(plan).awaitAllCancellable()
-                    applyGesture(plan)
-                }
+            launchZoom {
+                val plan = planGesture(gestureAnchor)
+                if (plan != null) prefetch(plan).awaitAllCancellable()
+                applyGesture(plan)
             }
         }
     }
@@ -1619,7 +1583,6 @@ private fun ZoomableCanvas(
                     translationY = zoomState.gestureOffsetY
                 }
                 .testTag(if (zoomState.isZoomed) "reader-zoomed" else "reader-not-zoomed"),
-            userScrollEnabled = canScroll,
             contentPadding = PaddingValues(vertical = 8.dp),
             content = content,
         )
@@ -1906,7 +1869,11 @@ private data class TileItem(
     val tileIndex: Int,
     val tile: PageTile,
     val isLastTile: Boolean = true,
-)
+) {
+    val key = "${readerPageKey(page)}|$tileIndex"
+}
+
+private fun readerPageKey(page: ComicPage): String = "${page.imageRef}|${page.crop?.leftPx ?: -1}"
 
 /**
  * Stable identity for one flattened tile row in the continuous list.
@@ -1917,8 +1884,7 @@ private data class TileItem(
  * like it "lost" its split. The image reference plus the crop origin identifies the source page
  * across chapters, and the tile index separates the tiles of one wide strip.
  */
-private fun stableTileKey(item: TileItem): String =
-    "${item.page.imageRef}|${item.page.crop?.leftPx ?: -1}|${item.tileIndex}"
+private fun stableTileKey(item: TileItem): String = item.key
 
 private fun placeholderTile(page: ComicPage, viewport: PageViewport, continuous: Boolean): PageTile {
     val scale = if (continuous) {
@@ -1959,13 +1925,12 @@ private fun rememberZoomLayouts(
     pages: List<ComicPage>,
     viewport: PageViewport,
     decoder: PageImageDecoder?,
-    paged: Boolean = false,
 ): ReaderZoomLayouts {
     val density = LocalDensity.current
     val pagePadding = with(density) { 4.dp.roundToPx().toFloat() }
     val contentPadding = with(density) { 8.dp.roundToPx().toFloat() }
-    return remember(pages, viewport, decoder, paged, pagePadding, contentPadding) {
-        ReaderZoomLayouts(pages, viewport, decoder, pagePadding, contentPadding, paged)
+    return remember(pages, viewport, decoder, pagePadding, contentPadding) {
+        ReaderZoomLayouts(pages, viewport, decoder, pagePadding, contentPadding)
     }
 }
 
@@ -1975,7 +1940,6 @@ private class ReaderZoomLayouts(
     private val decoder: PageImageDecoder?,
     private val pagePadding: Float,
     private val contentPadding: Float,
-    private val paged: Boolean,
 ) {
     // The current layout and transition target share their tile plans with the decoder and list.
     private val cache = LinkedHashMap<Float, ReaderZoomLayout>(3, 0.75f, true)
@@ -1994,9 +1958,8 @@ private class ReaderZoomLayouts(
             }
             tiles.sumOf { it.displayHeightPx }.toFloat()
         }
-        val itemHeights = if (paged) listOf(tileHeights.sum()) else tileHeights
         val layout = ReaderZoomLayout(
-            items, tileHeights, ZoomStrip(itemHeights, imageHeights, contentPadding, pagePadding),
+            items, ZoomStrip(tileHeights, imageHeights, contentPadding, pagePadding),
         )
         cache[scale] = layout
         if (cache.size > 3) cache.remove(cache.keys.first())
@@ -2006,7 +1969,6 @@ private class ReaderZoomLayouts(
 
 private data class ReaderZoomLayout(
     val items: List<TileItem>,
-    val tileHeights: List<Float>,
     val strip: ZoomStrip,
 )
 
@@ -2017,8 +1979,8 @@ internal fun tileItemHeightsPxAt(
     decoder: PageImageDecoder?,
     tilePaddingPx: Float,
 ): List<Float> =
-    ReaderZoomLayouts(pages, viewport, decoder, tilePaddingPx / 2f, 0f, paged = false)
-        .at(scale).tileHeights
+    ReaderZoomLayouts(pages, viewport, decoder, tilePaddingPx / 2f, 0f)
+        .at(scale).strip.itemHeights
 
 /** The index of the item that contains the absolute content offset [offsetPx], clamped to bounds.
  *

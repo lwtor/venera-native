@@ -18,6 +18,8 @@ sealed interface ReaderStatus {
     data object Failed : ReaderStatus
 }
 
+data class ReaderPageJump(val index: Int, val generation: Long)
+
 /**
  * Complete renderable state of the reader.
  *
@@ -72,6 +74,7 @@ data class ReaderUiState(
     val splitOverlapFraction: Float = PageSplit.DEFAULT_OVERLAP_FRACTION,
     /** Whether split pages show the right half before the left half for the current comic. */
     val splitRightToLeft: Boolean = false,
+    val pageJump: ReaderPageJump? = null,
 ) {
     val pageCount: Int get() = pages.size
 
@@ -85,3 +88,6 @@ data class ReaderUiState(
         return index - range.first + 1
     }
 }
+
+internal fun ReaderUiState.jumpTo(index: Int): ReaderPageJump =
+    ReaderPageJump(index, (pageJump?.generation ?: 0L) + 1L)
