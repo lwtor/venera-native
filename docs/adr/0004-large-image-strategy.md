@@ -261,3 +261,14 @@ WorkManager 2.12.0 的 `work-testing` 工件在当前镜像缺失，与工具链
   2. **打断即原子 commit**：任何取消补间的手势入口（`onTransformStart`、横向 `onPan`、`onGestureEnd`）取消动画后先「plan（anchor = 新 centroid / 已跟踪 centroid）→ preScroll → apply」提交当前瞬态，再 `beginGesture()` 从刚提交的状态起步，无回跳。再次双击是例外：只取消动画、不中间提交（中间提交会让 `isZoomed` 读到中间 scale，二次双击反向翻转），新 tween 从当前瞬态续接；放大分支的锚点泛化为「从当前瞬态视觉反解被点内容点」（纯函数 `zoomWindowTranslation`：`v_x = tap.x − cx − anchorRelX·r`，`v_y = (tap.y − cy) − anchorRelY·r`；从静止起步时退化为 11.1 第 3 条的公式，起始帧与当前瞬态连续、结束帧与提交后视觉一致）。
   3. **还原反向 tween**：还原改为「先 commit 后动画」——`planRestoreCommit`（newScale=1，offsetX 必为 0）→ preScroll → apply，同一帧设瞬态种子 `gestureScale = 旧scale`、`gestureOffsetX = 旧offsetX`、`gestureOffsetY = (tap.y − cy)(1 − 旧scale)`（此时 `renderScale = 旧scale`，瞬态视觉与提交前逐像素一致），tween 从 `r′ = 旧scale` 反向降到 1，每帧瞬态位移按纯函数 `restoreWindowTranslation`：`v_x(r′) = offsetX_old·(r′−1)/(oldScale−1)`，`v_y(r′) = (tap.y − cy)(1 − r′)`。种子帧与提交前逐像素一致；因 `|offsetX_old| ≤ w(oldScale−1)/2`，插值满足 `|v_x(r′)| ≤ w(r′−1)/2`，全程 r′≥1 无 letterbox；r′=1 时瞬态恰为恒等态，清除不可见。水平锚点随 r′→1 漂到自然适配位置（宽度自适应页无横向自由度，属预期）。
 - 与第 10/11 节的关系及已知限制：提交式缩放、绝对滚动锚定、瓦片级补偿平移全部不变；还原动画期间瓦片按已提交的 1x 布局渲染并 GPU 放大（1x 缓存命中，重解码在提交帧触发）；打断还原会原子提交中间 scale 并按其重规划重解码，属提交式缩放固有行为。
+
+### 11.4 缩放提交前预取目标 scale 可见 tile（2026-12-03，U-45）
+
+- 状态：Accepted；消除第 11.3 节原子提交之后仍残留的放大结束「位图弹入」跳变，提交式缩放与原子锚定模型不变。
+- 根因：放大提交使瓦片按新 scale 重规划，`PageTile` 的 `produceState` 因 key 变化重启立即丢弃旧位图；解码缓存键含目标尺寸，新 scale 的目标尺寸从未被解码过（预取只按当前 scale 进行），必然 cache miss → 可见瓦片短暂显示加载指示后位图弹入，视觉即「跳一下」。还原方向落回 1x 为热缓存命中，无挂起，故不闪——与缺陷只在放大方向出现的事实一致。
+- 决策：双击放大在**补间开始时**就并行解码**目标 scale** 的提交后可见瓦片，提交帧命中缓存实现零闪变。
+  1. **预取时机与范围**：`animateToggleZoom` 算出提交计划 `ZoomCommitPlan` 后、补间开始前调用注入的 `prefetch(plan)`，范围由纯函数 `tileItemsInOffsetWindow`（绝对偏移窗口 `[targetScroll − viewportHeight, targetScroll + 2·viewportHeight]`，首尾 clamp）映射为 item 下标区间——与布局共用同一 tile 规划纯函数（第 11.3 节），tile 与提交后完全一致。解码走注入的 `CachingPageImageDecoder`，结果自动入缓存。
+  2. **提交等待为兜底而非依赖**：补间结束后 `runCatching { awaitAll() }` 再原子提交；解码通常 250ms 内完成（等待 ≈0ms），极端未完成时画面停在补间终帧（视觉=提交后内容），只是提交稍晚，无跳变。解码失败吞掉，走瓦片自身 spinner/重试路径。
+  3. **取消语义**：动画被手势打断时，`ZoomableCanvas.cancelZoomAnimation()` 同时取消该动画登记的预取 deferreds，不打断则与在途解码同键幂等入缓存。
+  4. **还原方向无需预取**：还原提交回 1x，1x 瓦片自进入页面起就在缓存中（当前可见即 1x 解码或其缓存），提交帧无真实挂起；预取旧 scale 反而与缓存键设计（目标尺寸入键）不符、徒增解码。
+- 已知限制：捏合手势结束的提交无预取（走原子提交路径），极端情况仍可能有短暂解码占位；预取窗口按 viewport ± 边距估算，覆盖提交后视口有裕量但非全部相邻内容。

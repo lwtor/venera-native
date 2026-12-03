@@ -109,6 +109,8 @@ import dev.veneranative.core.image.tiling.PageTiling
 import dev.veneranative.core.image.tiling.PageViewport
 import dev.veneranative.core.model.ComicPage
 import dev.veneranative.core.model.PageSizeState
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -980,6 +982,44 @@ private fun ContinuousPages(
     val predictItemHeightsPx: (Float) -> List<Float> = { scale ->
         tileItemHeightsPxAt(latestPages, viewport, scale, latestDecoder, tilePaddingPx)
     }
+    // U-45: decodes the target-scale tiles of the post-commit viewport while the double-tap tween
+    // runs, so the commit frame hits the decode cache instead of flashing a spinner. The tiles come
+    // from the same planner the layout uses, and the window covers what the commit will show plus
+    // a viewport-height margin on each side.
+    val prefetchScope = rememberCoroutineScope()
+    val prefetchTiles: (Float, Float) -> List<Deferred<Unit>> = { scale, absoluteOffsetPx ->
+        val decoder = latestDecoder
+        if (decoder == null) {
+            emptyList()
+        } else {
+            val heights = tileItemHeightsPxAt(latestPages, viewport, scale, decoder, tilePaddingPx)
+            val window = tileItemsInOffsetWindow(
+                absoluteOffsetPx = absoluteOffsetPx,
+                viewportHeightPx = viewport.heightPx.toFloat(),
+                itemHeightsPx = heights,
+                contentPaddingPx = contentPaddingPx,
+            )
+            // Same planner and order as the layout items, so window indices line up with what the
+            // commit recomposes; pages whose size is not ready cannot be decoded reliably yet.
+            val pageTiles = latestPages.flatMap { page ->
+                planContinuousTilesPerPage(page, viewport, scale, decoder).map { tile -> page to tile }
+            }
+            window.filter { it in pageTiles.indices }
+                .mapNotNull { index -> pageTiles.getOrNull(index)?.takeIf { it.first.sizeState == PageSizeState.Ready } }
+                .map { (page, tile) ->
+                    prefetchScope.async {
+                        try {
+                            decoder.decode(decodeRequestFor(page, tile))
+                            Unit
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // A failed prefetch falls back to the tile's own spinner/retry path.
+                        }
+                    }
+                }
+        }
+    }
     // SideEffect keeps the resolver's closure fresh every composition without restarting gestures.
     SideEffect {
         pageHitTester.resolve = { y ->
@@ -1098,6 +1138,7 @@ private fun ContinuousPages(
         itemHeightsPx = itemHeightsPx,
         contentPaddingPx = contentPaddingPx,
         predictItemHeightsPx = predictItemHeightsPx,
+        prefetchTiles = prefetchTiles,
         handler = doubleTapZoomHandler,
         register = true,
     ) {
@@ -1423,6 +1464,35 @@ private fun PagedPage(
     val predictItemHeightsPx: (Float) -> List<Float> = { scale ->
         listOf(tileItemHeightsPxAt(listOf(page), viewport, scale, decoder, tilePaddingPx).sum())
     }
+    // U-45: same prefetch contract as ContinuousPages, for the paged single-page canvas.
+    val prefetchScope = rememberCoroutineScope()
+    val prefetchTiles: (Float, Float) -> List<Deferred<Unit>> = { scale, absoluteOffsetPx ->
+        if (decoder == null || page.sizeState != PageSizeState.Ready) {
+            emptyList()
+        } else {
+            val heights = tileItemHeightsPxAt(listOf(page), viewport, scale, decoder, tilePaddingPx)
+            val window = tileItemsInOffsetWindow(
+                absoluteOffsetPx = absoluteOffsetPx,
+                viewportHeightPx = viewport.heightPx.toFloat(),
+                itemHeightsPx = heights,
+                contentPaddingPx = contentPaddingPx,
+            )
+            val pageTiles = planContinuousTilesPerPage(page, viewport, scale, decoder)
+            window.filter { it in pageTiles.indices }.map { tileIndex ->
+                val tile = pageTiles[tileIndex]
+                prefetchScope.async {
+                    try {
+                        decoder.decode(decodeRequestFor(page, tile))
+                        Unit
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // A failed prefetch falls back to the tile's own spinner/retry path.
+                    }
+                }
+            }
+        }
+    }
     val listState = rememberLazyListState()
     val pageReady = page.sizeState == PageSizeState.Ready
     LaunchedEffect(listState, tiles.size, isLastChapterPage, pageReady) {
@@ -1440,6 +1510,7 @@ private fun PagedPage(
         itemHeightsPx = itemHeightsPx,
         contentPaddingPx = contentPaddingPx,
         predictItemHeightsPx = predictItemHeightsPx,
+        prefetchTiles = prefetchTiles,
         handler = doubleTapZoomHandler,
         register = isCurrentPage,
     ) {
@@ -1482,6 +1553,8 @@ private fun PagedPage(
  * and only then is the layout state mutated — the anchor request and the scale mutation land in the
  * same frame, so no stale-scroll frame can jump the page. Gestures that interrupt a double-tap
  * animation commit the interrupted transient first and continue from exactly what is on screen.
+ * A double-tap zoom-in prefetches ([prefetchTiles]) the target-scale tiles of the post-commit
+ * viewport in parallel with the tween, so the commit frame hits the decode cache (U-45).
  */
 @Composable
 private fun ZoomableCanvas(
@@ -1491,6 +1564,7 @@ private fun ZoomableCanvas(
     itemHeightsPx: List<Float>,
     contentPaddingPx: Float,
     predictItemHeightsPx: (Float) -> List<Float>,
+    prefetchTiles: (Float, Float) -> List<Deferred<Unit>>,
     handler: ReaderDoubleTapZoomHandler,
     register: Boolean,
     modifier: Modifier = Modifier,
@@ -1502,6 +1576,7 @@ private fun ZoomableCanvas(
     val viewportHeightPx = viewport.heightPx.toFloat()
     val animationScope = rememberCoroutineScope()
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
+    var zoomPrefetchJobs by remember { mutableStateOf<List<Deferred<Unit>>>(emptyList()) }
 
     fun currentScrollY(): Float {
         val visible = listState.layoutInfo.visibleItemsInfo
@@ -1541,6 +1616,15 @@ private fun ZoomableCanvas(
         }
     }
 
+    // U-45: cancels the double-tap animation together with its prefetch decodes, so an interrupted
+    // zoom does not keep decoding tiles it will no longer commit to.
+    fun cancelZoomAnimation() {
+        zoomAnimationJob?.cancel()
+        zoomAnimationJob = null
+        zoomPrefetchJobs.forEach { it.cancel() }
+        zoomPrefetchJobs = emptyList()
+    }
+
     // Fallback re-anchor: after a zoom commit the tiles are re-planned, so item heights change;
     // re-anchor the scroll once the new heights are known so the tapped/pinched content point stays
     // under the finger. The atomic commit path above already anchored the scroll via
@@ -1551,7 +1635,12 @@ private fun ZoomableCanvas(
         pendingScroll = null
         val (index, offset) = zoomScrollTarget(target, itemHeightsPx, contentPaddingPx, viewportHeightPx)
         val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
-        val alreadyAnchored = first != null && first.index == index && abs(first.offset + offset) <= 1
+        // LazyListItemInfo.offset is relative to the layout start and includes the leading content
+        // padding, so after requestScrollToItem(index, o) the first item rests at
+        // contentPaddingPx - o, not at -o (U-45: without the padding term this check was off by
+        // contentPaddingPx and the fallback re-scrolled on every commit).
+        val alreadyAnchored = first != null && first.index == index &&
+            abs(first.offset - (contentPaddingPx - offset)) <= 1
         if (!alreadyAnchored) listState.scrollToItem(index, offset)
     }
 
@@ -1565,8 +1654,7 @@ private fun ZoomableCanvas(
             return@SideEffect
         }
         handler.onTransformStart = { centroid ->
-            zoomAnimationJob?.cancel()
-            zoomAnimationJob = null
+            cancelZoomAnimation()
             // U-44: commit any transient the cancelled animation left behind so the pinch starts
             // from exactly what is on screen, then begin the gesture from that committed state.
             commitTransientToLayout(centroid)
@@ -1581,7 +1669,7 @@ private fun ZoomableCanvas(
             // A re-tap while an animation still runs replaces it from the current transient values
             // (no snap-back). No intermediate commit: the toggle direction must be decided by the
             // committed scale, so a re-tap mid-restore re-zooms in instead of bouncing.
-            zoomAnimationJob?.cancel()
+            cancelZoomAnimation()
             zoomAnimationJob = animationScope.launch {
                 zoomState.animateToggleZoom(
                     tap = tap,
@@ -1589,6 +1677,11 @@ private fun ZoomableCanvas(
                     scrollYPx = currentScrollY(),
                     contentLayoutHeightPx = contentLayoutHeightPx,
                     preScroll = { plan -> preScrollToAnchor(plan) },
+                    // U-45: decode the target-scale tiles while the tween runs; the deferreds are
+                    // tracked so an interrupted animation cancels them with it.
+                    prefetch = { plan ->
+                        prefetchTiles(plan.scale, plan.targetScrollYPx).also { zoomPrefetchJobs = it }
+                    },
                 ) { commit -> pendingScroll = commit.targetScrollYPx }
             }
         }
@@ -1598,8 +1691,7 @@ private fun ZoomableCanvas(
                 // Horizontal intent owns the gesture; vertical intent falls through to the list so
                 // scrolling (and flinging) through the page keeps working while zoomed.
                 abs(pan.x) > abs(pan.y) -> {
-                    zoomAnimationJob?.cancel()
-                    zoomAnimationJob = null
+                    cancelZoomAnimation()
                     commitTransientToLayout(gestureAnchor)
                     zoomState.beginGesture()
                     zoomState.panHorizontal(pan.x, viewport)
@@ -1609,8 +1701,7 @@ private fun ZoomableCanvas(
             }
         }
         handler.onGestureEnd = {
-            zoomAnimationJob?.cancel()
-            zoomAnimationJob = null
+            cancelZoomAnimation()
             commitTransientToLayout(gestureAnchor)
         }
     }
@@ -1963,6 +2054,43 @@ internal fun tileItemHeightsPxAt(
 ): List<Float> =
     pages.flatMap { page -> planContinuousTilesPerPage(page, viewport, scale, decoder) }
         .map { it.displayHeightPx + tilePaddingPx }
+
+/** The index of the item that contains the absolute content offset [offsetPx], clamped to bounds. */
+internal fun tileItemIndexAtOffset(
+    offsetPx: Float,
+    itemHeightsPx: List<Float>,
+    contentPaddingPx: Float,
+): Int {
+    if (itemHeightsPx.isEmpty()) return 0
+    var cursor = contentPaddingPx
+    itemHeightsPx.forEachIndexed { index, itemHeight ->
+        if (offsetPx < cursor + itemHeight || index == itemHeightsPx.lastIndex) return index
+        cursor += itemHeight
+    }
+    return 0
+}
+
+/**
+ * The index window of tile items whose content intersects the absolute offset window
+ * `[absoluteOffsetPx - viewportHeightPx, absoluteOffsetPx + 2 * viewportHeightPx]` — what the
+ * U-45 zoom commit will show right after landing, plus a viewport-height margin on each side.
+ *
+ * Both ends clamp to the list bounds; an empty list yields an empty range. Pure and decoder-free
+ * so JVM tests can assert the window selection directly; the heights come from
+ * [tileItemHeightsPxAt] planned at the commit's target scale, so the window indices line up with
+ * the items the commit recomposes.
+ */
+internal fun tileItemsInOffsetWindow(
+    absoluteOffsetPx: Float,
+    viewportHeightPx: Float,
+    itemHeightsPx: List<Float>,
+    contentPaddingPx: Float,
+): IntRange {
+    if (itemHeightsPx.isEmpty()) return IntRange.EMPTY
+    val first = tileItemIndexAtOffset(absoluteOffsetPx - viewportHeightPx, itemHeightsPx, contentPaddingPx)
+    val last = tileItemIndexAtOffset(absoluteOffsetPx + 2f * viewportHeightPx, itemHeightsPx, contentPaddingPx)
+    return first..last
+}
 
 private const val PAGE_PREDECODE_RADIUS = 3
 private const val PAGE_PREDECODE_IDLE_MILLIS = 100L

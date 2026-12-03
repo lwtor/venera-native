@@ -11,6 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import dev.veneranative.core.image.tiling.PageViewport
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.awaitAll
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -246,6 +248,10 @@ class ReaderZoomState {
      * If the coroutine is cancelled mid-animation the transient values stay as they are: a following
      * gesture commits them atomically ([planGestureCommit] → pre-scroll → [applyCommit]) and
      * continues from exactly what is on screen instead of snapping back.
+     *
+     * U-45: [prefetch] is called once with the commit plan before the tween starts, so the
+     * target-scale tiles of the post-commit viewport decode in parallel with the 250 ms animation
+     * and the commit frame hits the cache instead of flashing a spinner.
      */
     internal suspend fun animateToggleZoom(
         tap: Offset,
@@ -253,12 +259,13 @@ class ReaderZoomState {
         scrollYPx: Float,
         contentLayoutHeightPx: Float,
         preScroll: (ZoomCommitPlan) -> Unit = {},
+        prefetch: (ZoomCommitPlan) -> List<Deferred<Unit>> = { emptyList() },
         onCommit: (ZoomCommit) -> Unit = {},
     ) {
         if (isZoomed) {
             animateRestoreZoom(tap, viewport, scrollYPx, contentLayoutHeightPx, preScroll, onCommit)
         } else {
-            animateZoomIn(tap, viewport, scrollYPx, contentLayoutHeightPx, preScroll, onCommit)
+            animateZoomIn(tap, viewport, scrollYPx, contentLayoutHeightPx, preScroll, prefetch, onCommit)
         }
     }
 
@@ -283,6 +290,7 @@ class ReaderZoomState {
         scrollYPx: Float,
         contentLayoutHeightPx: Float,
         preScroll: (ZoomCommitPlan) -> Unit,
+        prefetch: (ZoomCommitPlan) -> List<Deferred<Unit>>,
         onCommit: (ZoomCommit) -> Unit,
     ) {
         // Anchored against the *current* visual: from rest the transient equals the committed
@@ -298,6 +306,10 @@ class ReaderZoomState {
             viewport = viewport,
             scrollYPx = scrollYPx,
         )
+        // U-45: decode the target-scale tiles of the post-commit viewport in parallel with the
+        // tween, so the commit frame finds them in the cache instead of flashing a spinner. A
+        // cancelled animation cancels the prefetches with it (see ZoomableCanvas).
+        val prefetchJobs = prefetch(plan)
         // The committed-layout point under the tap, relative to the viewport centre; the window
         // translation keeps this point under the tap at every frame of the tween. From rest this
         // reduces to the U-43 double-tap anchor (see [zoomWindowTranslation]).
@@ -322,6 +334,11 @@ class ReaderZoomState {
             val limitY = ((visualHeight - viewport.heightPx) / 2f).coerceAtLeast(0f)
             gestureOffsetY = window.y.coerceIn(-limitY, limitY)
         }
+        // The prefetches usually finish inside the tween; awaiting them before the commit keeps the
+        // first committed frame decoded. A failed prefetch is swallowed here — its tile falls back
+        // to its own spinner/retry path — and committing is never delayed by more than the
+        // in-flight decodes (the visual stays on the tween's final frame meanwhile).
+        runCatching { prefetchJobs.awaitAll() }
         // Atomic commit: the anchor request and the scale mutation land in the same frame, so the
         // last animated frame (which equals the post-commit visual) is followed directly by the
         // committed layout — no stale-scroll frame in between (U-44).

@@ -2,13 +2,41 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-45 双击放大提交前的预取解码：消灭提交帧位图弹入跳变（DONE）
+
+- 用户反馈（U-44 真机走查）：双击放大动画结束后画面仍有「跳一下」——位置不再跳（U-44 原子提交已修复失效帧），但瓦片位图弹入造成解码闪变。
+- 根因（均在源码核实，非位置竞态）：
+  - 放大提交时 `zoomState.scale` 1→2 → item 按 scale-2 重新规划 → `PageTile` 的 `produceState`（key 含 tile）重启，第一行 `value = null` 立即丢弃旧位图 → 所有可见 tile 短暂显示 `CircularProgressIndicator`。
+  - `CachingPageImageDecoder` 缓存键含 `targetWidthPx x targetHeightPx`：scale-2 的解码目标尺寸全新，必然 miss，真实解码几十~上百 ms → 位图弹入 = 跳变。
+  - `predecodePage` 永远按当前 `zoomState.scale` 预解码，提交前 scale-2 从未被解码过。
+  - 还原方向是 1x 热缓存命中、无真实挂起，故不闪——与用户反馈的对称性一致。
+- 修复 A（放大补间期间预取目标 scale 的可见 tile，核心）：
+  - `ReaderZoomState.animateToggleZoom` / `animateZoomIn` 增加 `prefetch: (ZoomCommitPlan) -> List<Deferred<Unit>> = { emptyList() }` 参数：算出 `plan` 之后、`ratio.animateTo` 之前调用一次（解码与 250ms 补间并行）；补间结束后、`preScroll(plan)` 之前 `runCatching { deferreds.awaitAll() }`，失败吞掉继续提交（解码失败走 PageTile 自身 spinner/重试路径）。还原分支不预取（1x 热缓存）。
+  - `ZoomableCanvas` 新增参数 `prefetchTiles: (Float, Float) -> List<Deferred<Unit>>`，转发为 `prefetch = { plan -> prefetchTiles(plan.scale, plan.targetScrollYPx) }`；新增 `cancelZoomAnimation()`：取消动画 job 时同时取消该动画登记的预取 deferreds（四个打断入口统一走它）。
+  - `ContinuousPages` / `PagedPage` 各自实现 `prefetchTiles`：对每个页面 `planContinuousTilesPerPage(page, viewport, scale, decoder)`（与布局共用同一 planner，tile 与提交后完全一致）平铺为 `(page, tile)`，用新纯函数 `tileItemsInOffsetWindow` 把绝对偏移窗口 `[absoluteOffsetPx − viewportHeight, absoluteOffsetPx + 2·viewportHeight]` 映射为 item 下标区间（首尾 clamp 到列表边界），对区间内每个 `sizeState == Ready` 的页面 tile `prefetchScope.async { decoder.decode(decodeRequestFor(page, tile)) }`（`decodeRequestFor` 已处理 crop 偏移；解码走注入的 `CachingPageImageDecoder`，结果自动入缓存）。`decoder == null` 时返回空列表。
+  - 提交等待是「通常 0ms」的兜底：解码 250ms 内未完成的极端情况，画面停在补间终帧（视觉=提交后内容），无跳变、只是提交稍晚。
+- 修复 B（`alreadyAnchored` 的 padding 偏移，顺带硬伤）：
+  - U-44 的兜底锚点校验 `abs(first.offset + offset) <= 1` 有误：`LazyListItemInfo.offset` 相对布局起点且**含前导 contentPadding**，`requestScrollToItem(index, o)` 应用后首项 offset = `contentPaddingPx − o`，原校验恒差 `contentPaddingPx`（≈22px），兜底阻塞式 `scrollToItem` 每次提交后都会误触发。改为 `abs(first.offset - (contentPaddingPx - offset)) <= 1`。
+- 验证（真实执行）：
+  - `JAVA_HOME=<JDK17> ./gradlew.bat :feature:reader:compileDebugKotlin :feature:reader:compileDebugUnitTestKotlin :feature:reader:compileDebugAndroidTestKotlin` — BUILD SUCCESSFUL。
+  - `:feature:reader:testDebugUnitTest :app:assembleRelease` — BUILD SUCCESSFUL。`ReaderZoomStateTest` 16/16（全部保持通过）；新增 `TileItemsInOffsetWindowTest` 5/5（正常区间 `[600,900]→0..1`、首尾 clamp（负起点→0、超尾→末项）、空列表→EMPTY、窗口远超列表总长→0..3、跨尺度锚定同一 item）。
+  - 全模块 5 个套件共 63 项 0 失败。
+  - `git diff --check` 无空白错误；被改文件全部 `w/lf`。
+  - androidTest 编译通过，未执行（真机由用户验收）。
+- 已知限制/风险：
+  - 捏合手势结束的提交无预取（走 `commitGesture` 原子路径），极端情况仍可能有短暂解码占位。
+  - 补间 250ms 内未完成的极端解码：提交稍晚（画面停在补间终帧），无跳变。
+  - 被打断动画的预取随 `cancelZoomAnimation` 一并取消；未打断而新预取与在途解码目标键相同，重复解码幂等入缓存。
+  - 未在真机走查放大结束是否仍有可感知闪变；待用户验收。
+- 决策：缩放提交前预取目标 scale 可见 tile、提交帧命中缓存实现零闪变（含还原方向为何无需预取），补记到 `docs/adr/0004-large-image-strategy.md` §11.4；版本升至 2.13.6（versionCode 2_013_006）。
+
 ## U-44 双击缩放两个体验缺陷：放大动画结束跳一下、还原过程两侧白条且结束闪一下（DONE）
 
 - 用户反馈（U-43 布局级缩放真机走查）：双击放大动画结束后画面「跳一下」；双击还原（2x→1x）过程中画面两侧出现空白条、还原结束闪一下。
 - 根因（均在源码核实）：
   - 放大结束跳变：U-43 的双击动画在 tween 结束后才 `applyCommit`，提交引发的瓦片重规划（item 高度变化）要等下一次重组才生效，随后的 `LaunchedEffect` 兜底滚动又晚一帧——中间渲染了一帧「新 scale + 旧滚动」的失效帧，视觉上跳一下。
   - 还原白条/结束闪烁：还原 tween 把节点 `renderScale` 从 2 补到目标比率 0.5（`newScale/scale = 1/2`），低于 1 的比率下内容比视口窄，节点级缩放必然露出两侧背景（白条）；结束提交回到 r=1 时瞬态被清掉，视觉再跳一次。
-- 修复 A（原子 commit，消灭失效帧）：
+- 修复 A（原子 commit，消灭失效帧；注：位置跳变就此消灭，瓦片位图弹入的解码闪变残余由 U-45 提交前预取解决）：
   - `ReaderZoomState` 把提交拆成 plan/apply：`computeCommit`/`applyCommit` 公开为 internal API（plan 纯函数返回 `ZoomCommitPlan(scale, offsetX, targetScrollYPx)`，不写任何状态）；新增 `planGestureCommit`（捏合提交计划，scale 不变返回 null）、`applyPanOnlyCommit`（仅横移提交）、`planRestoreCommit`（还原提交计划）。
   - 共享 tile 规划助手：`ReaderScreen` 新增 internal 纯函数 `planContinuousTilesPerPage(page, viewport, scale, decoder)` 与 `tileItemHeightsPxAt(pages, viewport, scale, decoder, tilePaddingPx)`；`ContinuousPages`/`PagedPage` 的布局规划与 `ZoomableCanvas` 的预测（新参数 `predictItemHeightsPx: (Float) -> List<Float>`）走同一份函数，预测高度与重组高度逐字节一致。
   - 原子锚定：`ZoomableCanvas` 新增 `preScrollToAnchor(plan)`——用 `predictItemHeightsPx(plan.scale)` 把 `plan.targetScrollYPx` 换算为 `(index, offset)` 后调用非阻塞的 `listState.requestScrollToItem`（下一次 remeasure 应用锚点），再 `applyCommit(plan)`；锚点请求与 scale 突变落在同一 dispatcher 回合/同一帧，提交后重组帧直接呈现正确位置。`LaunchedEffect` 兜底保留，但锚点已匹配（first.index 相同且 `|first.offset + offset| <= 1`）时跳过阻塞式 `scrollToItem`。
@@ -713,7 +741,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.5（versionCode 2013005），对应 U-44；2.13.4 是上一个正式发布版本。
+- 应用版本：2.13.6（versionCode 2013006），对应 U-45；2.13.5 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。
