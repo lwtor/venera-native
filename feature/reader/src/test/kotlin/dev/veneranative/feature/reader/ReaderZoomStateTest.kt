@@ -1,5 +1,6 @@
 package dev.veneranative.feature.reader
 
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.ui.geometry.Offset
 import dev.veneranative.core.image.decode.PageImageDecoder
 import dev.veneranative.core.image.tiling.DecodeStrategy
@@ -9,6 +10,11 @@ import dev.veneranative.core.image.tiling.PageRegion
 import dev.veneranative.core.image.tiling.PageTile
 import dev.veneranative.core.image.tiling.PageViewport
 import dev.veneranative.core.model.ComicPage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
@@ -302,6 +308,63 @@ class ReaderZoomStateTest {
         assertFalse(state.isGesturing)
         assertEquals(1f, state.renderScale)
     }
+
+    @Test fun `cancelling the zoom during the prefetch await leaves the transient uncommitted`() {
+        runBlocking {
+            // A prefetch that never completes pins the animation in the await right before the
+            // commit; the manual frame clock drives the tween deterministically.
+            val never = CompletableDeferred<Unit>()
+            val clock = ManualFrameClock()
+            val prefetchStarted = CompletableDeferred<Unit>()
+            val state = ReaderZoomState()
+
+            val job = launch(clock) {
+                state.animateToggleZoom(
+                    tap = Offset(75f, 50f),
+                    viewport = viewport,
+                    scrollYPx = 0f,
+                    contentLayoutHeightPx = 100f,
+                    prefetch = {
+                        prefetchStarted.complete(Unit)
+                        listOf(never)
+                    },
+                )
+            }
+            prefetchStarted.await()
+            // Frame times past the 250 ms tween duration, so the transient reaches its final
+            // ratio and the animation parks in the prefetch await.
+            listOf(0L, 16L, 100L, 500L, 500L, 500L).forEach { frameMillis ->
+                clock.tick(frameMillis * 1_000_000L)
+                yield()
+            }
+            // The tween has finished but nothing is committed yet: the layout state is untouched.
+            assertEquals(2f, state.gestureScale)
+            assertEquals(1f, state.scale)
+            assertEquals(0f, state.offsetX)
+
+            // Cancelling here must rethrow the cancellation at the prefetch await (U-46): a
+            // cancelled animation must not run its non-suspending commit calls afterwards.
+            job.cancel()
+            job.join()
+
+            assertEquals(1f, state.scale)
+            assertEquals(0f, state.offsetX)
+            assertEquals(2f, state.gestureScale)
+            assertTrue(state.isGesturing)
+            assertFalse(state.isZoomed)
+        }
+    }
+}
+
+/** Frame clock that advances only when the test ticks it, making the tween deterministic. */
+private class ManualFrameClock : MonotonicFrameClock {
+    private val frames = Channel<Long>(capacity = 8)
+
+    suspend fun tick(frameTimeNanos: Long) {
+        frames.send(frameTimeNanos)
+    }
+
+    override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = onFrame(frames.receive())
 }
 
 /** Plan-only decoder fake for the shared-planner tests; decoding is never invoked. */

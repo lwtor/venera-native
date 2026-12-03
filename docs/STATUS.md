@@ -2,6 +2,26 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-46 捏合松手的预取提交：消灭捏合路径的解码占位（DONE）
+
+- 用户反馈（U-45 真机走查）：双击放大已零闪变，但捏合（pinch）手势松手提交时仍有解码占位——U-45 只给双击路径加了预取，捏合路径没有。
+- 根因：`ZoomableCanvas.onGestureEnd` 同步调用 `commitTransientToLayout`（plan → preScroll → applyCommit），scale 变化即触发 tile 重规划 → `PageTile` 重启解码 → 与 U-45 相同的位图弹入/占位。
+- 修复（捏合松手异步预取提交）：
+  - `onGestureEnd` 改为 `zoomAnimationJob = animationScope.launch { commitTransientToLayoutAsync(gestureAnchor) }`。新增 suspend 私有函数 `commitTransientToLayoutAsync(anchor)`：`planGestureCommit` → 无 scale 变化走 `applyPanOnlyCommit` 直接返回；否则 `prefetchTiles(plan.scale, plan.targetScrollYPx).awaitAllCancellable()` → `preScrollToAnchor` → `applyCommit` → `pendingScroll`。等待窗内 transient 未提交（`isGesturing` 仍为 true → `userScrollEnabled` 为 false，滚动不会改变 scrollY，plan 读取安全），画面冻结在手势终帧（瞬态视觉 == 提交后视觉），等待量级通常 50~150ms（3~5 个 tile 区域解码），提交落地当帧已是解码位图。
+  - 复用 `zoomAnimationJob` 槽位：三个打断入口（onTransformStart / onDoubleTap / onPan 横向分支）现都调 `cancelZoomAnimation()`，捏合待提交 job 自动被覆盖取消；取消后 transient 保持未提交原值，`commitTransientToLayout`（同步路径，onTransformStart/onPan 保留不动）会基于它重新 plan——语义自洽。
+  - **修 U-45 引入的隐患**：`runCatching { deferreds.awaitAll() }` 会吞掉 `CancellationException`，job 在 await 期间被取消时协程会继续执行其后的非挂起提交调用，造成「已取消的动画仍然提交了布局」的脏状态。新增 internal 工具 `List<Deferred<Unit>>.awaitAllCancellable()`（ReaderZoomState.kt，纯 top-level）：非 CancellationException 失败照旧吞掉继续，CancellationException 必须重抛以维持取消语义；`animateZoomIn`（U-45 的同款 await）与新 `commitTransientToLayoutAsync` 统一改用该工具。
+- 验证（真实执行）：
+  - `JAVA_HOME=<JDK17> ./gradlew.bat :feature:reader:compileDebugKotlin :feature:reader:compileDebugUnitTestKotlin :feature:reader:compileDebugAndroidTestKotlin` — BUILD SUCCESSFUL。
+  - `:feature:reader:testDebugUnitTest :app:assembleRelease` — BUILD SUCCESSFUL。`ReaderZoomStateTest` **17/17**（16 项既有全部保持通过；新增取消安全测试：手动帧时钟（`ManualFrameClock`，实现 `MonotonicFrameClock.withFrameNanos` 从 Channel 取帧时间）驱动 tween 越过 250ms 时长，预取挂起在永不完成的 `CompletableDeferred` 上，cancel+join 后断言 `scale==1`、`offsetX==0` 未提交、`gestureScale==2` 瞬态保持、`isGesturing==true`——若 CE 被吞，提交会执行使该断言失败）。
+  - 全模块 5 个套件共 64 项 0 失败（ControlsTapTarget 6、ControlsTimer 3、ViewModel 33、ZoomState 17、OffsetWindow 5）。
+  - `git diff --check` 无空白错误；被改文件全部 `w/lf`。
+  - androidTest 编译通过，未执行（真机由用户验收）。
+- 已知限制/风险：
+  - 捏合松手的等待窗内画面冻结（瞬态视觉 == 提交后视觉，用户不可感知）；极端大图解码超过等待窗时提交顺延，画面停在终帧，无跳变。
+  - 捏合预取窗口按目标 scroll ± 边距估算，覆盖提交后视口有裕量但非全部相邻内容。
+  - 未在真机走查捏合松手是否仍有可感知占位；待用户验收。
+- 决策：捏合松手异步预取提交（等待窗语义、取消与打断自洽性、CancellationException 重抛原因），补记到 `docs/adr/0004-large-image-strategy.md` §11.5；版本升至 2.13.7（versionCode 2_013_007）。
+
 ## U-45 双击放大提交前的预取解码：消灭提交帧位图弹入跳变（DONE）
 
 - 用户反馈（U-44 真机走查）：双击放大动画结束后画面仍有「跳一下」——位置不再跳（U-44 原子提交已修复失效帧），但瓦片位图弹入造成解码闪变。
@@ -24,7 +44,7 @@
   - `git diff --check` 无空白错误；被改文件全部 `w/lf`。
   - androidTest 编译通过，未执行（真机由用户验收）。
 - 已知限制/风险：
-  - 捏合手势结束的提交无预取（走 `commitGesture` 原子路径），极端情况仍可能有短暂解码占位。
+  - 捏合手势结束的提交无预取（走 `commitGesture` 原子路径），极端情况仍可能有短暂解码占位——该残余由 U-46 的捏合异步预取提交解决；极端大图解码超出等待窗时提交顺延、画面停在终帧的措辞保留。
   - 补间 250ms 内未完成的极端解码：提交稍晚（画面停在补间终帧），无跳变。
   - 被打断动画的预取随 `cancelZoomAnimation` 一并取消；未打断而新预取与在途解码目标键相同，重复解码幂等入缓存。
   - 未在真机走查放大结束是否仍有可感知闪变；待用户验收。
@@ -741,7 +761,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.6（versionCode 2013006），对应 U-45；2.13.5 是上一个正式发布版本。
+- 应用版本：2.13.7（versionCode 2013007），对应 U-46；2.13.6 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

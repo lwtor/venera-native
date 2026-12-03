@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import dev.veneranative.core.image.tiling.PageViewport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.awaitAll
 import kotlin.math.abs
@@ -337,8 +338,9 @@ class ReaderZoomState {
         // The prefetches usually finish inside the tween; awaiting them before the commit keeps the
         // first committed frame decoded. A failed prefetch is swallowed here — its tile falls back
         // to its own spinner/retry path — and committing is never delayed by more than the
-        // in-flight decodes (the visual stays on the tween's final frame meanwhile).
-        runCatching { prefetchJobs.awaitAll() }
+        // in-flight decodes (the visual stays on the tween's final frame meanwhile). Cancellation is
+        // rethrown, so a cancelled animation never commits the layout afterwards (U-46).
+        prefetchJobs.awaitAllCancellable()
         // Atomic commit: the anchor request and the scale mutation land in the same frame, so the
         // last animated frame (which equals the post-commit visual) is followed directly by the
         // committed layout — no stale-scroll frame in between (U-44).
@@ -476,6 +478,23 @@ internal data class ZoomCommitPlan(
 ) {
     /** The caller-facing commit, for code paths that do not need the plan/apply split. */
     fun toCommit(): ZoomCommit = ZoomCommit(scale, targetScrollYPx)
+}
+
+/**
+ * Awaits every prefetch deferred before a zoom commit. A decode failure is swallowed — its tile
+ * falls back to its own spinner/retry path and the commit proceeds — but a [CancellationException]
+ * is always rethrown: the awaiting coroutine is being cancelled (e.g. an interrupting gesture
+ * cancelled the animation), and swallowing it would let the *cancelled* animation continue past the
+ * await into the non-suspending commit calls, leaving a dirty committed layout (U-46).
+ */
+internal suspend fun List<Deferred<Unit>>.awaitAllCancellable() {
+    try {
+        awaitAll()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // A failed prefetch falls back to the tile's own spinner/retry path.
+    }
 }
 
 /**

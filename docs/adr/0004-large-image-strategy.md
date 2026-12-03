@@ -272,3 +272,13 @@ WorkManager 2.12.0 的 `work-testing` 工件在当前镜像缺失，与工具链
   3. **取消语义**：动画被手势打断时，`ZoomableCanvas.cancelZoomAnimation()` 同时取消该动画登记的预取 deferreds，不打断则与在途解码同键幂等入缓存。
   4. **还原方向无需预取**：还原提交回 1x，1x 瓦片自进入页面起就在缓存中（当前可见即 1x 解码或其缓存），提交帧无真实挂起；预取旧 scale 反而与缓存键设计（目标尺寸入键）不符、徒增解码。
 - 已知限制：捏合手势结束的提交无预取（走原子提交路径），极端情况仍可能有短暂解码占位；预取窗口按 viewport ± 边距估算，覆盖提交后视口有裕量但非全部相邻内容。
+
+### 11.5 捏合松手的异步预取提交（2026-12-03，U-46）
+
+- 状态：Accepted；把第 11.4 节的预取推广到捏合路径，消除捏合松手提交的解码占位，原子提交与预取模型不变。
+- 根因：`onGestureEnd` 同步走 plan → preScroll → apply，scale 变化即触发瓦片重规划，新 scale 的目标尺寸未预取过（11.4 只覆盖双击路径），提交帧必然 cache miss → 位图弹入。
+- 决策：捏合松手改为**异步预取提交**——`onGestureEnd` 在动画槽位上启动 `commitTransientToLayoutAsync`：plan（无 scale 变化则仅应用横移并返回）→ 预取目标 scale 的提交后可见瓦片（复用 11.4 的窗口与规划器）→ `awaitAllCancellable` → preScroll → apply。等待窗语义与自洽性：
+  1. **等待窗不可见**：等待期间瞬态未提交（`isGesturing` 为 true，用户滚动被禁用，滚动坐标不会漂移，plan 读取安全），画面冻结在手势终帧——瞬态视觉与提交后视觉一致，用户无感；等待量级通常为几个 tile 的区域解码（50~150ms）。
+  2. **取消与打断自洽**：异步提交复用动画 job 槽位，三个打断入口（`onTransformStart` / 再次双击 / 横向 `onPan`）经 `cancelZoomAnimation()` 覆盖取消；取消后瞬态保持未提交原值，`onTransformStart` 的同步 `commitTransientToLayout` 基于它重新 plan——被打断的提交不会落地。
+  3. **CancellationException 必须重抛**：预取等待若用 `runCatching { awaitAll() }`，job 被取消时 CE 被吞，协程会继续执行其后的**非挂起**提交调用（取消不阻止非挂起代码），造成「已取消的动画仍然提交了布局」的脏状态。工具 `awaitAllCancellable` 只吞非 CE 失败、CE 一律重抛，双击与捏合两条预取路径统一使用。
+- 与第 10/11 节的关系及已知限制：提交式缩放、原子锚定、瓦片级补偿平移不变；等待窗内极端大图解码超时时提交顺延（画面停在终帧，无跳变）；捏合预取窗口同 11.4 的边距估算。

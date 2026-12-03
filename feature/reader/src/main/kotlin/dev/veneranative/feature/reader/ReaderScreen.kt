@@ -1554,7 +1554,8 @@ private fun PagedPage(
  * same frame, so no stale-scroll frame can jump the page. Gestures that interrupt a double-tap
  * animation commit the interrupted transient first and continue from exactly what is on screen.
  * A double-tap zoom-in prefetches ([prefetchTiles]) the target-scale tiles of the post-commit
- * viewport in parallel with the tween, so the commit frame hits the decode cache (U-45).
+ * viewport in parallel with the tween, so the commit frame hits the decode cache (U-45); a pinch
+ * release commits asynchronously after prefetching the same window (U-46).
  */
 @Composable
 private fun ZoomableCanvas(
@@ -1617,12 +1618,34 @@ private fun ZoomableCanvas(
     }
 
     // U-45: cancels the double-tap animation together with its prefetch decodes, so an interrupted
-    // zoom does not keep decoding tiles it will no longer commit to.
+    // zoom does not keep decoding tiles it will no longer commit to. The pinch-release commit
+    // (U-46) reuses the same job slot, so an interrupting gesture cancels it the same way: the
+    // cancellation is rethrown at its prefetch await and the layout state stays uncommitted.
     fun cancelZoomAnimation() {
         zoomAnimationJob?.cancel()
         zoomAnimationJob = null
         zoomPrefetchJobs.forEach { it.cancel() }
         zoomPrefetchJobs = emptyList()
+    }
+
+    // U-46: asynchronous pinch-release commit. A scale-changing commit replans tiles, so the
+    // target-scale tiles of the post-commit viewport are prefetched first and awaited, and only
+    // then is the layout committed atomically — the commit frame lands decoded instead of flashing
+    // a spinner. While waiting, the transient stays uncommitted: `isGesturing` keeps user scrolling
+    // disabled so the scroll cannot move under the plan, and the visual is frozen on the gesture's
+    // final frame, which already equals the post-commit visual (no visible freeze). An interrupting
+    // gesture cancels this job; the cancellation is rethrown at the prefetch await, so the layout
+    // state is never committed by a cancelled gesture.
+    suspend fun commitTransientToLayoutAsync(anchor: Offset) {
+        val plan = zoomState.planGestureCommit(anchor, viewport, currentScrollY())
+        if (plan == null) {
+            zoomState.applyPanOnlyCommit(viewport)
+            return
+        }
+        prefetchTiles(plan.scale, plan.targetScrollYPx).awaitAllCancellable()
+        preScrollToAnchor(plan)
+        zoomState.applyCommit(plan)
+        pendingScroll = plan.targetScrollYPx
     }
 
     // Fallback re-anchor: after a zoom commit the tiles are re-planned, so item heights change;
@@ -1702,7 +1725,9 @@ private fun ZoomableCanvas(
         }
         handler.onGestureEnd = {
             cancelZoomAnimation()
-            commitTransientToLayout(gestureAnchor)
+            // U-46: commit asynchronously so the target-scale tiles can be prefetched first (see
+            // commitTransientToLayoutAsync); the gesture's final frame is frozen meanwhile.
+            zoomAnimationJob = animationScope.launch { commitTransientToLayoutAsync(gestureAnchor) }
         }
     }
 
