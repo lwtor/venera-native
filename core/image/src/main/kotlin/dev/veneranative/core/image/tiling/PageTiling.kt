@@ -71,10 +71,17 @@ object PageTiling {
         sourceHeightPx: Int,
         viewport: PageViewport,
         zoom: Float,
+        budgetBytes: Long = DEFAULT_DECODE_BUDGET_BYTES,
     ): List<PageTile> {
         val scale = fitWidthScale(sourceWidthPx, viewport.widthPx) * zoom
         val displayWidthPx = (sourceWidthPx * scale).roundToInt().coerceAtLeast(1)
-        val maxTileSourceHeightPx = (viewport.heightPx * TILE_SCREEN_HEIGHT_FACTOR / scale)
+        // A tile is bounded both by screen height and by the decode budget. At high zoom the width
+        // grows, so the height cap shrinks to keep one tile's pixels inside the budget instead of
+        // forcing a coarser sample that would blur the zoomed page (ADR-0004 §2.3).
+        val maxHeightByScreen = viewport.heightPx * TILE_SCREEN_HEIGHT_FACTOR
+        val maxHeightByBudget = budgetBytes.toFloat() / (displayWidthPx.toLong() * BYTES_PER_PIXEL_ARGB_8888)
+        val maxTileDisplayHeightPx = minOf(maxHeightByScreen, maxHeightByBudget).coerceAtLeast(1f)
+        val maxTileSourceHeightPx = (maxTileDisplayHeightPx / scale)
             .roundToInt()
             .coerceIn(1, sourceHeightPx)
         val count = ceil(sourceHeightPx.toFloat() / maxTileSourceHeightPx.toFloat()).toInt()

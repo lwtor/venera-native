@@ -34,6 +34,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -119,10 +121,8 @@ import android.content.Context
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -956,30 +956,17 @@ private fun ContinuousPages(
     doubleTapZoomHandler: ReaderDoubleTapZoomHandler,
 ) {
     val zoomState = rememberReaderZoomState()
-    val zoomAnimationScope = rememberCoroutineScope()
-    var animateZoom by remember { mutableStateOf(false) }
-    var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
-    val renderedScale by animateFloatAsState(
-        targetValue = zoomState.scale,
-        animationSpec = if (animateZoom) tween(260, easing = FastOutSlowInEasing) else snap(),
-        label = "reader-zoom-scale",
-    )
-    val renderedOffsetX by animateFloatAsState(
-        targetValue = zoomState.offsetX,
-        animationSpec = if (animateZoom) tween(260, easing = FastOutSlowInEasing) else snap(),
-        label = "reader-zoom-offset-x",
-    )
-    val renderedOffsetY by animateFloatAsState(
-        targetValue = zoomState.offsetY,
-        animationSpec = if (animateZoom) tween(260, easing = FastOutSlowInEasing) else snap(),
-        label = "reader-zoom-offset-y",
-    )
-    val items = remember(state.pages, viewport, decoder) {
+    val tilePaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
+    val contentPaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
+    val items = remember(state.pages, viewport, decoder, zoomState.scale) {
         state.pages.flatMap { page ->
-            val tiles = decoder?.plan(page, viewport, zoom = 1f, continuous = true)
+            val tiles = decoder?.plan(page, viewport, zoom = zoomState.scale, continuous = true)
                 ?: listOf(placeholderTile(page, viewport, continuous = true))
             tiles.mapIndexed { index, tile -> TileItem(page, index, tile) }
         }
+    }
+    val itemHeightsPx = remember(items, tilePaddingPx) {
+        items.map { it.tile.displayHeightPx + tilePaddingPx }
     }
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = items.indexOfFirst { it.page.index == state.currentPageIndex }.coerceAtLeast(0),
@@ -989,8 +976,8 @@ private fun ContinuousPages(
     // SideEffect keeps the resolver's closure fresh every composition without restarting gestures.
     SideEffect {
         pageHitTester.resolve = { y ->
-            if (zoomState.scale != 1f) {
-                // Zoomed, the canvas offset no longer matches the list's local coordinates.
+            if (zoomState.isGesturing) {
+                // Mid-pinch the canvas transform no longer matches the list's local coordinates.
                 null
             } else {
                 val visible = listState.layoutInfo.visibleItemsInfo
@@ -1047,62 +1034,11 @@ private fun ContinuousPages(
         snapshotFlow {
             val visibleLast = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
             items.isNotEmpty() && listState.layoutInfo.totalItemsCount > 0 &&
-                visibleLast == items.lastIndex && !listState.canScrollForward && !zoomState.isZoomed &&
+                visibleLast == items.lastIndex && !listState.canScrollForward &&
                 lastPageReady
         }.distinctUntilChanged().collect(onChapterEndChange)
     }
-    val tilePaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
-    val contentHeightPx = items.sumOf { it.tile.displayHeightPx.toLong() + tilePaddingPx.toLong() }.toFloat()
-    SideEffect {
-        doubleTapZoomHandler.onDoubleTap = { point ->
-            zoomAnimationJob?.cancel()
-            animateZoom = true
-            zoomState.toggleZoomAt(
-                centroid = point,
-                pivot = Offset(viewport.widthPx / 2f, viewport.heightPx / 2f),
-                viewport = viewport,
-                contentWidthPx = viewport.widthPx.toFloat(),
-                contentHeightPx = contentHeightPx,
-            )
-            zoomAnimationJob = zoomAnimationScope.launch {
-                delay(260)
-                animateZoom = false
-            }
-        }
-        doubleTapZoomHandler.onTransformStart = {
-            zoomAnimationJob?.cancel()
-            animateZoom = false
-        }
-        doubleTapZoomHandler.onTransform = { point, factor, pan ->
-            zoomState.applyGesture(
-                centroid = point,
-                pivot = Offset(viewport.widthPx / 2f, viewport.heightPx / 2f),
-                pan = pan,
-                zoomFactor = factor,
-                viewport = viewport,
-                contentWidthPx = viewport.widthPx * zoomState.scale,
-                contentHeightPx = contentHeightPx * zoomState.scale,
-            )
-        }
-        doubleTapZoomHandler.onPan = { point, pan ->
-            if (!zoomState.isZoomed) false else {
-                zoomAnimationJob?.cancel()
-                animateZoom = false
-                zoomState.applyGesture(
-                    centroid = point,
-                    pivot = Offset(viewport.widthPx / 2f, viewport.heightPx / 2f),
-                    pan = pan,
-                    zoomFactor = 1f,
-                    viewport = viewport,
-                    contentWidthPx = viewport.widthPx * zoomState.scale,
-                    contentHeightPx = contentHeightPx * zoomState.scale,
-                )
-                true
-            }
-        }
-        doubleTapZoomHandler.onGestureEnd = {}
-    }
-    LaunchedEffect(listState, viewport, decoder) {
+    LaunchedEffect(listState, viewport, decoder, zoomState.scale) {
         if (decoder == null) return@LaunchedEffect
         val jobs = mutableMapOf<Int, Pair<ComicPage, Job>>()
         val completed = mutableMapOf<Int, ComicPage>()
@@ -1134,7 +1070,7 @@ private fun ContinuousPages(
                 val job = launch {
                     try {
                         delay(PAGE_PREDECODE_IDLE_MILLIS)
-                        predecodePage(page, viewport, decoder, continuous = true)
+                        predecodePage(page, viewport, decoder, continuous = true, zoom = zoomState.scale)
                         completed[pageIndex] = page
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
@@ -1148,20 +1084,14 @@ private fun ContinuousPages(
             }
         }
     }
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                scaleX = renderedScale
-                scaleY = renderedScale
-                transformOrigin = TransformOrigin.Center
-                translationX = renderedOffsetX
-                translationY = renderedOffsetY
-            }
-            .testTag(if (zoomState.isZoomed) "reader-zoomed" else "reader-not-zoomed"),
-        userScrollEnabled = true,
-        contentPadding = PaddingValues(vertical = 8.dp),
+    ZoomableCanvas(
+        viewport = viewport,
+        zoomState = zoomState,
+        listState = listState,
+        itemHeightsPx = itemHeightsPx,
+        contentPaddingPx = contentPaddingPx,
+        handler = doubleTapZoomHandler,
+        register = true,
     ) {
         items(items, key = { stableTileKey(it) }) { item ->
             PageTile(
@@ -1413,8 +1343,9 @@ private suspend fun predecodePage(
     viewport: PageViewport,
     decoder: PageImageDecoder,
     continuous: Boolean,
+    zoom: Float = 1f,
 ) {
-    val tile = decoder.plan(page, viewport, zoom = 1f, continuous = continuous).firstOrNull() ?: return
+    val tile = decoder.plan(page, viewport, zoom = zoom, continuous = continuous).firstOrNull() ?: return
     decoder.predecode(decodeRequestFor(page, tile))
 }
 
@@ -1459,27 +1390,14 @@ private fun PagedPage(
     doubleTapZoomHandler: ReaderDoubleTapZoomHandler,
 ) {
     val zoomState = rememberReaderZoomState()
-    val zoomAnimationScope = rememberCoroutineScope()
-    var animateZoom by remember { mutableStateOf(false) }
-    var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
-    val renderedScale by animateFloatAsState(
-        targetValue = zoomState.scale,
-        animationSpec = if (animateZoom) tween(260, easing = FastOutSlowInEasing) else snap(),
-        label = "reader-zoom-scale",
-    )
-    val renderedOffsetX by animateFloatAsState(
-        targetValue = zoomState.offsetX,
-        animationSpec = if (animateZoom) tween(260, easing = FastOutSlowInEasing) else snap(),
-        label = "reader-zoom-offset-x",
-    )
-    val renderedOffsetY by animateFloatAsState(
-        targetValue = zoomState.offsetY,
-        animationSpec = if (animateZoom) tween(260, easing = FastOutSlowInEasing) else snap(),
-        label = "reader-zoom-offset-y",
-    )
-    val tiles = remember(page, viewport, decoder) {
-        decoder?.plan(page, viewport, zoom = 1f, continuous = true)
+    val tilePaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
+    val contentPaddingPx = with(LocalDensity.current) { 8.dp.toPx() }
+    val tiles = remember(page, viewport, decoder, zoomState.scale) {
+        decoder?.plan(page, viewport, zoom = zoomState.scale, continuous = true)
             ?: listOf(placeholderTile(page, viewport, continuous = true))
+    }
+    val itemHeightsPx = remember(tiles, tilePaddingPx) {
+        listOf(tiles.sumOf { it.displayHeightPx.toLong() }.toFloat() + tilePaddingPx * tiles.size)
     }
     val listState = rememberLazyListState()
     val pageReady = page.sizeState == PageSizeState.Ready
@@ -1487,78 +1405,18 @@ private fun PagedPage(
         if (!isLastChapterPage) return@LaunchedEffect
         snapshotFlow {
             tiles.isNotEmpty() && listState.layoutInfo.totalItemsCount > 0 &&
-                !listState.canScrollForward && !zoomState.isZoomed &&
+                !listState.canScrollForward &&
                 pageReady
         }.distinctUntilChanged().collect(onChapterEndChange)
     }
-    val contentWidthPx = PageTiling.fitWidthScale(page.widthPx, viewport.widthPx) * page.widthPx
-    val contentHeightPx = PageTiling.fitWidthScale(page.widthPx, viewport.widthPx) * page.heightPx
-    SideEffect {
-        if (isCurrentPage) {
-            doubleTapZoomHandler.onDoubleTap = { point ->
-                zoomAnimationJob?.cancel()
-                animateZoom = true
-                zoomState.toggleZoomAt(
-                    centroid = point,
-                    pivot = Offset(viewport.widthPx / 2f, viewport.heightPx / 2f),
-                    viewport = viewport,
-                    contentWidthPx = contentWidthPx,
-                    contentHeightPx = contentHeightPx,
-                )
-                zoomAnimationJob = zoomAnimationScope.launch {
-                    delay(260)
-                    animateZoom = false
-                }
-            }
-            doubleTapZoomHandler.onTransformStart = {
-                zoomAnimationJob?.cancel()
-                animateZoom = false
-            }
-            val applyPointerTransform: (Offset, Float, Offset) -> Unit = { centroid, zoomFactor, pan ->
-                zoomState.applyGesture(
-                    centroid = centroid,
-                    pivot = Offset(viewport.widthPx / 2f, viewport.heightPx / 2f),
-                    pan = pan,
-                    zoomFactor = zoomFactor,
-                    viewport = viewport,
-                    contentWidthPx = contentWidthPx * zoomState.scale,
-                    contentHeightPx = contentHeightPx * zoomState.scale,
-                )
-            }
-            doubleTapZoomHandler.onTransform = applyPointerTransform
-            doubleTapZoomHandler.onPan = { point, pan ->
-                if (!zoomState.isZoomed) {
-                    false
-                } else {
-                    zoomAnimationJob?.cancel()
-                    animateZoom = false
-                    applyPointerTransform(point, 1f, pan)
-                    true
-                }
-            }
-            doubleTapZoomHandler.onGestureEnd = {}
-        } else {
-            doubleTapZoomHandler.onDoubleTap = null
-            doubleTapZoomHandler.onTransformStart = null
-            doubleTapZoomHandler.onTransform = null
-            doubleTapZoomHandler.onPan = null
-            doubleTapZoomHandler.onGestureEnd = null
-        }
-    }
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                scaleX = renderedScale
-                scaleY = renderedScale
-                transformOrigin = TransformOrigin.Center
-                translationX = renderedOffsetX
-                translationY = renderedOffsetY
-            }
-            .testTag(if (zoomState.isZoomed) "reader-zoomed" else "reader-not-zoomed"),
-        userScrollEnabled = !zoomState.isZoomed,
-        contentPadding = PaddingValues(vertical = 8.dp),
+    ZoomableCanvas(
+        viewport = viewport,
+        zoomState = zoomState,
+        listState = listState,
+        itemHeightsPx = itemHeightsPx,
+        contentPaddingPx = contentPaddingPx,
+        handler = doubleTapZoomHandler,
+        register = isCurrentPage,
     ) {
         item(key = page.imageRef) {
             Column(
@@ -1578,6 +1436,100 @@ private fun PagedPage(
             }
         }
     }
+}
+
+/**
+ * A zoomable page canvas shared by continuous and paged reading.
+ *
+ * Zoom is committed to layout: tiles are planned at [ReaderZoomState.scale], vertical browsing is the
+ * list's real scroll (so panned-to content is always composed and decoded, never blank), and
+ * horizontal panning is a clamped translation over the full zoomed width. A pinch shows a transient
+ * [graphicsLayer] transform for finger-following; on release the transform is committed and the list
+ * is scrolled so the content point under the gesture centroid stays put.
+ */
+@Composable
+private fun ZoomableCanvas(
+    viewport: PageViewport,
+    zoomState: ReaderZoomState,
+    listState: LazyListState,
+    itemHeightsPx: List<Float>,
+    contentPaddingPx: Float,
+    handler: ReaderDoubleTapZoomHandler,
+    register: Boolean,
+    modifier: Modifier = Modifier,
+    content: LazyListScope.() -> Unit,
+) {
+    var gestureAnchor by remember { mutableStateOf(Offset.Zero) }
+    var pendingScroll by remember { mutableStateOf<Float?>(null) }
+    val contentLayoutHeightPx = itemHeightsPx.sum() + contentPaddingPx * 2f
+    val viewportHeightPx = viewport.heightPx.toFloat()
+
+    fun currentScrollY(): Float =
+        -(listState.layoutInfo.visibleItemsInfo.firstOrNull()?.offset ?: 0).toFloat()
+
+    // After a zoom commit the tiles are re-planned, so item heights change; re-anchor the scroll once
+    // the new heights are known so the tapped/pinched content point stays under the finger. The scale
+    // is also a key so the anchor still applies when heights happen to be unchanged.
+    LaunchedEffect(itemHeightsPx, zoomState.scale) {
+        val target = pendingScroll ?: return@LaunchedEffect
+        pendingScroll = null
+        val (index, offset) = zoomScrollTarget(target, itemHeightsPx, contentPaddingPx, viewportHeightPx)
+        listState.scrollToItem(index, offset)
+    }
+
+    SideEffect {
+        if (!register) {
+            handler.onDoubleTap = null
+            handler.onTransformStart = null
+            handler.onTransform = null
+            handler.onPan = null
+            handler.onGestureEnd = null
+            return@SideEffect
+        }
+        handler.onTransformStart = { centroid ->
+            gestureAnchor = centroid
+            zoomState.beginGesture()
+        }
+        handler.onTransform = { centroid, factor, pan ->
+            gestureAnchor = centroid
+            zoomState.updateGesture(centroid, pan, factor, viewport, contentLayoutHeightPx)
+        }
+        handler.onDoubleTap = { tap ->
+            zoomState.toggleZoomAt(tap, viewport, currentScrollY())?.let { pendingScroll = it.targetScrollYPx }
+        }
+        handler.onPan = { _, pan ->
+            when {
+                !zoomState.isZoomed -> false
+                // Horizontal intent owns the gesture; vertical intent falls through to the list so
+                // scrolling (and flinging) through the page keeps working while zoomed.
+                abs(pan.x) > abs(pan.y) -> {
+                    zoomState.panHorizontal(pan.x, viewport)
+                    true
+                }
+                else -> false
+            }
+        }
+        handler.onGestureEnd = {
+            zoomState.commitGesture(gestureAnchor, viewport, currentScrollY())?.let { pendingScroll = it.targetScrollYPx }
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                scaleX = zoomState.renderScale
+                scaleY = zoomState.renderScale
+                transformOrigin = TransformOrigin.Center
+                translationX = zoomState.gestureOffsetX
+                translationY = zoomState.gestureOffsetY
+            }
+            .testTag(if (zoomState.isZoomed) "reader-zoomed" else "reader-not-zoomed"),
+        userScrollEnabled = !zoomState.isGesturing,
+        contentPadding = PaddingValues(vertical = 8.dp),
+        content = content,
+    )
 }
 
 /** Result of one tile decode. Kept private so no bitmap reference can leak into reader state. */

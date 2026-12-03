@@ -206,3 +206,31 @@ S2-07C12 将 AGP 升至 9.3.1（要求 Gradle 9.5.0），采用 AGP 内置 KGP 2
 因此，§7.2 中 Coil 3.4.0 / KSP 2.3.10 的版本选择及其“当前工具链无法读取 Kotlin 2.4 metadata”结论是历史记录，不再代表当前状态。Coil 更新为 3.6.3，`quickjs-kt` 更新为 1.0.15；图像模块和来源引擎 JVM 测试均通过，来源引擎 instrumentation 源码编译及 Debug/Release 构建通过。QuickJS 1.0.15 提供正在运行的求值中断 API；S2-07C13 已将 timeout/cancel 传递到独立 evaluation job，并通过死循环回归确认停止和引擎重建。版本兼容判断参考 [Kotlin Gradle 配置兼容表](https://kotlinlang.org/docs/gradle-configure-project.html)、[Kotlin 2.4.20 发布说明](https://kotlinlang.org/docs/whatsnew2420.html)、[AGP 9.3 发布说明](https://developer.android.com/build/releases/agp-9-3-0-release-notes) 与 [KSP releases](https://github.com/google/ksp/releases)。
 
 WorkManager 2.12.0 的 `work-testing` 工件在当前镜像缺失，与工具链升级无关，仍保留 runtime/testing 2.11.2；这是 Stage 2 Lint 门禁的未解项，记录在 `docs/STATUS.md`。
+
+## 10. 阅读器缩放提交到布局（2026-11-27）
+
+- 状态：Accepted（U-42）
+- 范围：本节规定缩放如何与第 2.3 节的切分/预算规则衔接，阈值（24 MiB 预算、整页 `inSampleSize ≤ 2`、瓦片高度 ≤ 1.5 屏）不变。
+
+### 10.1 背景
+
+此前阅读器把整个 `LazyColumn` 用一个绘制期 `graphicsLayer` 放大。`LazyColumn` 只组合/解码布局视口内的瓦片，
+绘制变换不改变布局视口，导致：放大后平移到的区域没有瓦片被组合/解码（白屏）；放大时单指拖动被拦截成平移、
+列表不滚动，新瓦片永不加载；瓦片恒按 `zoom = 1f` 解码，放大只是 GPU 拉伸。双击锚点又被「内容居中」钳制模型
+钳掉，表现为只放大固定中间区域。
+
+### 10.2 决策
+
+1. **缩放提交到布局**：瓦片按当前缩放尺度 `plan(zoom = scale)` 规划与解码；`scale` 是布局尺度而非绘制变换。
+2. **纵向浏览=真实列表滚动**：放大后纵向拖动交还 `LazyColumn`，可见内容永远被组合/解码，放大后也能继续翻页翻章；
+   横向平移是对放大全宽瓦片的钳制 `translationX`，横向不出白。
+3. **捏合临时变换**：捏合期间用 `graphicsLayer` 临时缩放跟手，松手/双击提交回布局尺度，并按锚点重定位滚动
+   （`zoomScrollTarget` 把绝对内容偏移映射为 item + offset，钳制到可滚范围）。
+4. **瓦片预算高度上限**：`continuousTiles` 在高缩放时单瓦片显示高度同时受 1.5 屏与 `budget / (displayWidth × 4)` 约束，
+   使按显示分辨率的解码仍落在预算内，而不是被迫降采样把放大页糊掉（与第 2.3 节第 4 条「预算优先」一致）。
+
+### 10.3 后果
+
+- 放大后平移不再白屏、可持续浏览、按新尺度重解码；缓存键含目标尺寸，缩回 1x 命中缓存。
+- 放大清晰度仍受源图分辨率与第 2.3 节预算采样（最多约 1.41 倍 GPU 放大）约束。
+- 提交为即时落位，重解码期间可见瓦片短暂显示加载指示；未做旧位图过渡，列为已知限制。

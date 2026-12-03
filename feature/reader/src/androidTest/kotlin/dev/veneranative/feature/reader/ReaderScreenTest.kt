@@ -235,13 +235,21 @@ class ReaderScreenTest {
     }
 
     @Test
-    fun zoomDoesNotStartAnotherTileDecode() {
+    fun zoomReplansAndDecodesTilesAtTheNewScale() {
         val decodeCount = AtomicInteger()
+        val plannedZooms = mutableListOf<Float>()
         val decoder = object : PageImageDecoder {
             override val strategy = DecodeStrategy.Region
-            override fun plan(page: ComicPage, viewport: PageViewport, zoom: Float, continuous: Boolean) = listOf(
-                PageTile(PageRegion(0, 0, page.widthPx, page.heightPx), viewport.widthPx, viewport.heightPx),
-            )
+            override fun plan(page: ComicPage, viewport: PageViewport, zoom: Float, continuous: Boolean): List<PageTile> {
+                plannedZooms.add(zoom)
+                return listOf(
+                    PageTile(
+                        PageRegion(0, 0, page.widthPx, page.heightPx),
+                        (viewport.widthPx * zoom).toInt().coerceAtLeast(1),
+                        (viewport.heightPx * zoom).toInt().coerceAtLeast(1),
+                    ),
+                )
+            }
             override suspend fun decode(request: PageDecodeRequest): DecodedPageImage {
                 decodeCount.incrementAndGet()
                 val bitmap = Bitmap.createBitmap(
@@ -278,8 +286,10 @@ class ReaderScreenTest {
         }
 
         composeRule.onNodeWithTag("reader-zoomed").assertIsDisplayed()
-        composeRule.waitForIdle()
-        assertEquals(initialDecodeCount, decodeCount.get())
+        // Zoom is committed to layout: tiles are re-planned at 2x and decoded again, so the zoomed
+        // page is rendered at the new resolution instead of up-scaling the fitted bitmap.
+        composeRule.waitUntil(5_000) { decodeCount.get() > initialDecodeCount }
+        assertTrue(plannedZooms.any { it == 2f })
     }
 
     @Test

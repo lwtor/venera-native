@@ -2,6 +2,38 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-42 阅读器放大改为布局级缩放，修正固定区域/白屏/不加载（DONE）
+
+- 用户反馈：双击放大只放大固定的一块小区域；放大后平移超过边界整屏变白；放大后没有加载逻辑，只能缩小才能继续浏览。
+- 根因：缩放是纯绘制期变换。`ReaderScreen` 把整个 `LazyColumn` 用一个 `graphicsLayer` 放大，但
+  `LazyColumn` 只组合/解码「布局视口」内的瓦片，绘制变换不改变布局视口：
+  - 放大后平移看到的区域对应瓦片根本没被组合/解码 → 白屏；放大时单指拖动被拦截成平移，列表不滚动，新瓦片永不加载。
+  - 双击锚点偏移被「内容居中」钳制模型限制，而列表内容从顶部排布，页高小于屏高时锚点被钳掉，永远放大中间一块。
+  - 所有瓦片按 `zoom = 1f` 规划解码，放大只是 GPU 拉伸小位图，不按新尺度重解码。
+  解码层早已具备 `plan(zoom)` / `planWindow` 与预算采样（ADR-0004），UI 未接入。
+- 修复（缩放提交到布局）：
+  - `ReaderZoomState` 重写：`scale` 是瓦片规划/解码的尺度，`offsetX` 是横向平移；捏合期间用临时变换
+    （`gestureScale/OffsetX/OffsetY`）跟手，松手/双击提交回 `scale`/`offsetX` 并算出保持锚点的滚动偏移
+    （`ZoomCommit`）。新增纯函数 `zoomScrollTarget` 把绝对内容偏移映射为 `(itemIndex, offset)` 并钳制到可滚范围。
+  - `ReaderScreen` 抽出共享 `ZoomableCanvas`（连续与翻页共用）：瓦片按 `zoomState.scale` 规划；纵向浏览=真实列表滚动
+    （永远组合/解码可见内容，放大后也能继续翻页翻章），横向=钳制平移（瓦片按放大全宽解码，横向不平移不出白）；
+    提交后按锚点 `scrollToItem` 重定位。单指拖动按主轴分流：横向意图归平移，纵向意图交还列表（保留惯性滚动）。
+  - 移除放大时对章节末尾检测与长按命中测试的屏蔽（命中测试仅在捏合临时变换期间返回 null）；预解码按当前缩放尺度。
+  - `PageTiling.continuousTiles` 放大时按 24 MiB 预算限制单瓦片显示高度（`budgetBytes` 可注入），避免被迫降采样导致放大不清晰。
+  - 双击提交为即时落位（去掉原 260ms 绘制变换补间）；放大后按新尺度重解码，缓存键含目标尺寸，缩回 1x 命中缓存。
+- 验证：
+  - `sh gradlew :core:image:compileDebugKotlin :feature:reader:compileDebugKotlin :feature:reader:compileDebugUnitTestKotlin :feature:reader:compileDebugAndroidTestKotlin :core:image:compileDebugUnitTestKotlin --console=plain` — BUILD SUCCESSFUL。
+  - `sh gradlew :feature:reader:testDebugUnitTest --tests '*ReaderZoomStateTest' :core:image:testDebugUnitTest --tests '*PageTilingTest' --console=plain` — BUILD SUCCESSFUL（重写缩放状态 8 项：双击锚点/顶部锚点/捏合提交/无尺度变化仅平移/横向钳制/回到最小复位/滚动映射；新增高缩放预算高度上限 1 项）。
+  - `sh gradlew :app:assembleDebug --console=plain` — BUILD SUCCESSFUL。
+  - `git diff --check` — PASS。
+  - androidTest `zoomDoesNotStartAnotherTileDecode` 改写为 `zoomReplansAndDecodesTilesAtTheNewScale`（断言放大按 2x 重新规划并重解码），仅编译。
+- 已知限制/风险：
+  - 放大清晰度受源图分辨率与 ADR-0004 预算采样（最多约 1.41 倍 GPU 放大）约束；源图本身不够宽时放大不会增加细节。
+  - 双击/松手提交为即时落位，重解码期间可见瓦片短暂显示加载指示；未做旧位图过渡。
+  - 横向意图的单指拖动不带动纵向惯性；纵向浏览需纵向意图拖动（交还列表，含惯性）。
+  - 未在真机走查双击锚点、放大平移/继续浏览、捏合手感与深色/大字体；待用户验收。
+- 决策：缩放提交到布局、纵向交还列表滚动、瓦片预算高度上限补记到 `docs/adr/0004-large-image-strategy.md`；版本升至 2.13.3（versionCode 2_013_003）。
+
 ## U-41 zero搬运网重启后要求登录与阅读时自动重新登录（DONE）
 
 - 用户反馈：zero搬运网漫画源每次重启应用后进入阅读都提示登录，在漫画源设置点「重新登录」后恢复；要求确认真实原因，并增加阅读时兜底：若返回需要登录且已有保存的登录信息，自动登录后重试。
@@ -629,7 +661,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.2（versionCode 2013002），对应 U-41；2.13.1 是上一个正式发布版本。
+- 应用版本：2.13.3（versionCode 2013003），对应 U-42；2.13.2 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

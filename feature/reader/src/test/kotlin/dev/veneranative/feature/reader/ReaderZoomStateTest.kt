@@ -4,95 +4,105 @@ import androidx.compose.ui.geometry.Offset
 import dev.veneranative.core.image.tiling.PageViewport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReaderZoomStateTest {
     private val viewport = PageViewport(100, 100)
 
-    @Test fun `pan is ignored at minimum scale so parent scrolling stays available`() {
+    @Test fun `horizontal pan is ignored at minimum scale so parent scrolling stays available`() {
         val state = ReaderZoomState()
-        state.applyGesture(Offset(50f, 50f), Offset(50f, 50f), Offset(40f, 50f), 1f, viewport, 100f, 300f)
+        state.panHorizontal(40f, viewport)
         assertFalse(state.isZoomed)
         assertEquals(0f, state.offsetX)
-        assertEquals(0f, state.offsetY)
     }
 
-    @Test fun `zoomed content pans within its current bounds`() {
-        val state = ReaderZoomState()
-        state.applyGesture(Offset(50f, 50f), Offset(50f, 50f), Offset.Zero, 2f, viewport, 100f, 100f)
-        state.applyGesture(Offset(50f, 50f), Offset(50f, 50f), Offset(500f, -500f), 1f, viewport, 200f, 200f)
-        assertTrue(state.isZoomed)
-        assertEquals(50f, state.offsetX)
-        assertEquals(-50f, state.offsetY)
-    }
-
-    @Test fun `zooming back to minimum resets translation`() {
-        val state = ReaderZoomState()
-        state.applyGesture(Offset(50f, 50f), Offset(50f, 50f), Offset.Zero, 2f, viewport, 100f, 100f)
-        state.applyGesture(Offset(50f, 50f), Offset(50f, 50f), Offset(20f, 20f), 1f, viewport, 200f, 200f)
-        state.applyGesture(Offset(50f, 50f), Offset(50f, 50f), Offset.Zero, 0.1f, viewport, 200f, 200f)
-        assertEquals(1f, state.scale)
-        assertEquals(0f, state.offsetX)
-        assertEquals(0f, state.offsetY)
-    }
-
-    @Test fun `double tap zooms to two times around the tap and toggles back`() {
+    @Test fun `double tap zooms to two times keeping the tap anchored and toggles back`() {
         val state = ReaderZoomState()
         val tap = Offset(75f, 50f)
 
-        state.toggleZoomAt(tap, Offset(50f, 50f), viewport, 100f, 100f)
+        val commit = state.toggleZoomAt(tap, viewport, scrollYPx = 0f)
 
-        assertEquals(2f, state.scale)
+        requireNotNull(commit)
+        assertEquals(2f, commit.scale)
         assertEquals(-25f, state.offsetX)
-        assertEquals(0f, state.offsetY)
+        // The tapped content point (base y=50) lands at 2x layout y=100; scrolling to 50 keeps it at screen y=50.
+        assertEquals(50f, commit.targetScrollYPx)
         assertTrue(state.isZoomed)
+        assertFalse(state.isGesturing)
 
-        state.toggleZoomAt(tap, Offset(50f, 50f), viewport, 200f, 200f)
+        val back = state.toggleZoomAt(tap, viewport, scrollYPx = commit.targetScrollYPx)
 
-        assertEquals(1f, state.scale)
+        requireNotNull(back)
+        assertEquals(1f, back.scale)
         assertEquals(0f, state.offsetX)
-        assertEquals(0f, state.offsetY)
+        assertEquals(0f, back.targetScrollYPx)
         assertFalse(state.isZoomed)
     }
 
-    @Test fun `pinch zoom keeps the gesture centroid anchored and clamps translation`() {
+    @Test fun `double tap near the top anchors above the centre instead of a fixed middle region`() {
         val state = ReaderZoomState()
-        state.applyGesture(
-            centroid = Offset(75f, 50f),
-            pivot = Offset(50f, 50f),
-            pan = Offset.Zero,
-            zoomFactor = 2f,
-            viewport = viewport,
-            contentWidthPx = 100f,
-            contentHeightPx = 100f,
-        )
-
-        assertEquals(-25f, state.offsetX)
-        assertEquals(0f, state.offsetY)
-
-        state.applyGesture(
-            centroid = Offset(75f, 50f),
-            pivot = Offset(50f, 50f),
-            pan = Offset(500f, 0f),
-            zoomFactor = 1f,
-            viewport = viewport,
-            contentWidthPx = 200f,
-            contentHeightPx = 200f,
-        )
-        assertEquals(50f, state.offsetX)
+        val commit = state.toggleZoomAt(Offset(50f, 10f), viewport, scrollYPx = 0f)
+        requireNotNull(commit)
+        // base y=10 -> 2x layout y=20; scroll to 20-10=10 keeps the tap at screen y=10.
+        assertEquals(10f, commit.targetScrollYPx)
     }
 
-    @Test fun `double tap uses the current tile origin for vertical anchoring`() {
+    @Test fun `pinch keeps the centroid anchored and commits to layout`() {
         val state = ReaderZoomState()
-        state.toggleZoomAt(
-            centroid = Offset(50f, 75f),
-            pivot = Offset(50f, 10f),
-            viewport = viewport,
-            contentWidthPx = 100f,
-            contentHeightPx = 300f,
-        )
+        state.beginGesture()
+        state.updateGesture(Offset(75f, 50f), Offset.Zero, 2f, viewport, contentLayoutHeightPx = 100f)
 
-        assertEquals(-65f, state.offsetY)
+        assertEquals(2f, state.gestureScale)
+        assertEquals(2f, state.renderScale)
+        assertTrue(state.isGesturing)
+
+        val commit = state.commitGesture(Offset(75f, 50f), viewport, scrollYPx = 0f)
+        requireNotNull(commit)
+        assertEquals(2f, commit.scale)
+        assertEquals(-25f, state.offsetX)
+        assertEquals(50f, commit.targetScrollYPx)
+        assertFalse(state.isGesturing)
+        assertEquals(1f, state.renderScale)
+    }
+
+    @Test fun `pinch that does not change scale only applies horizontal pan`() {
+        val state = ReaderZoomState()
+        state.toggleZoomAt(Offset(50f, 50f), viewport, scrollYPx = 0f)
+        state.beginGesture()
+        state.updateGesture(Offset(50f, 50f), Offset(30f, 0f), 1f, viewport, contentLayoutHeightPx = 200f)
+        val commit = state.commitGesture(Offset(50f, 50f), viewport, scrollYPx = 0f)
+        assertNull(commit)
+        assertEquals(2f, state.scale)
+        assertEquals(30f, state.offsetX)
+    }
+
+    @Test fun `zoomed horizontal pan clamps to the content bounds`() {
+        val state = ReaderZoomState()
+        state.toggleZoomAt(Offset(50f, 50f), viewport, scrollYPx = 0f)
+        state.panHorizontal(500f, viewport)
+        assertEquals(50f, state.offsetX)
+        state.panHorizontal(-500f, viewport)
+        assertEquals(-50f, state.offsetX)
+    }
+
+    @Test fun `pinch back to minimum resets translation`() {
+        val state = ReaderZoomState()
+        state.beginGesture()
+        state.updateGesture(Offset(50f, 50f), Offset.Zero, 2f, viewport, contentLayoutHeightPx = 100f)
+        state.updateGesture(Offset(50f, 50f), Offset.Zero, 0.1f, viewport, contentLayoutHeightPx = 100f)
+        assertEquals(1f, state.gestureScale)
+        assertEquals(0f, state.gestureOffsetX)
+        assertEquals(0f, state.gestureOffsetY)
+    }
+
+    @Test fun `scroll target maps an absolute offset to an item and clamps to the range`() {
+        val heights = listOf(100f, 100f, 100f)
+        assertEquals(0 to 0, zoomScrollTarget(0f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
+        assertEquals(1 to 40, zoomScrollTarget(150f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
+        // total = 20 + 300 = 320, maxScroll = 220 -> last item, offset 10.
+        assertEquals(2 to 10, zoomScrollTarget(500f, heights, contentPaddingPx = 10f, viewportHeightPx = 100f))
+        assertEquals(0 to 0, zoomScrollTarget(50f, emptyList(), contentPaddingPx = 10f, viewportHeightPx = 100f))
     }
 }

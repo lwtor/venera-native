@@ -91,6 +91,24 @@ class PageTilingTest {
     }
 
     @Test
+    fun highZoomCapsTileHeightByTheDecodeBudgetSoTilesStaySharp() {
+        val tiles = PageTiling.continuousTiles(
+            sourceWidthPx = 1080,
+            sourceHeightPx = 16000,
+            viewport = viewport,
+            zoom = 5f,
+        )
+
+        // At 5x the display width is 5400px; the budget caps each tile's display height well below
+        // 1.5 screens so a display-resolution decode still fits instead of being down-sampled.
+        tiles.forEach { tile ->
+            val bytes = tile.displayWidthPx.toLong() * tile.displayHeightPx * PageTiling.BYTES_PER_PIXEL_ARGB_8888
+            assertTrue(bytes <= PageTiling.DEFAULT_DECODE_BUDGET_BYTES)
+        }
+        assertTrue(tiles.size > 6)
+    }
+
+    @Test
     fun pagedWindowStartsAtTheTopAndStaysInsideTheSource() {
         val tile = PageTiling.windowTile(
             sourceWidthPx = 1080,
