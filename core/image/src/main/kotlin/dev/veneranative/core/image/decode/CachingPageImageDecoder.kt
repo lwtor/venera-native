@@ -15,20 +15,19 @@ class CachingPageImageDecoder(
     private val cache: PageImageCache,
 ) : PageImageDecoder by delegate {
 
-    override suspend fun decode(request: PageDecodeRequest): DecodedPageImage {
-        val key = cacheKey(request)
-        val cached = cache.get(key)
-        if (cached != null) {
-            return DecodedPageImage(
-                bitmap = cached,
-                byteCount = cached.allocationByteCount,
-                decodeMillis = 0L,
-                inSampleSize = 1,
-                strategy = strategy,
-            )
-        }
-        return delegate.decode(request).also { cache.put(key, it.bitmap) }
+    override fun cached(request: PageDecodeRequest): DecodedPageImage? {
+        val bitmap = cache.get(cacheKey(request)) ?: return null
+        return DecodedPageImage(
+            bitmap = bitmap,
+            byteCount = bitmap.allocationByteCount,
+            decodeMillis = 0L,
+            inSampleSize = 1,
+            strategy = strategy,
+        )
     }
+
+    override suspend fun decode(request: PageDecodeRequest): DecodedPageImage =
+        cached(request) ?: delegate.decode(request).also { cache.put(cacheKey(request), it.bitmap) }
 
     override suspend fun predecode(request: PageDecodeRequest) {
         decode(request)

@@ -13,14 +13,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * Window selection for the U-45 zoom-commit prefetch: the tiles decoded while the double-tap
- * tween runs must be exactly the items the commit will show, plus a viewport-height margin.
- */
+/** Tile selection for the zoom landing viewport. */
 class TileItemsInOffsetWindowTest {
     private val viewport = PageViewport(100, 100)
 
-    // Two pages of two tiles each; every item is 608 px tall at 1x (600 tile + 8 spacing).
+    // Two pages of two tiles each; every item is 604 px tall at 1x (600 tile + 4 page padding).
     private val pages = listOf(
         ComicPage(index = 0, imageRef = "p0", widthPx = 800, heightPx = 1200),
         ComicPage(index = 1, imageRef = "p1", widthPx = 800, heightPx = 1200),
@@ -40,14 +37,11 @@ class TileItemsInOffsetWindowTest {
         )
     }
 
-    @Test fun `window covers the visible strip plus the viewport-height margins`() {
+    @Test fun `window covers both visible tiles when the viewport crosses a tile boundary`() {
         val heights = tileItemHeightsPxAt(pages, viewport, 1f, decoder, tilePaddingPx = 8f)
-        // Item boundaries at 1x in the padding-less content coordinate (U-47):
-        // [0,608) [608,1216) [1216,1824) [1824,2432).
-        // Offset 700 with viewport 100 -> window [600, 900] -> items 0 and 1.
-        assertEquals(0..1, tileItemsInOffsetWindow(700f, 100f, heights, contentPaddingPx = 8f))
-        // Deep in item 3: window [2300, 2600] -> item 3 only (the end clamps to the last item).
-        assertEquals(3..3, tileItemsInOffsetWindow(2400f, 100f, heights, contentPaddingPx = 8f))
+        // Tile boundary at 604. With 8 px of leading padding, the visible range is [542, 642).
+        assertEquals(0..1, tileItemsInOffsetWindow(550f, 100f, heights, contentPaddingPx = 8f))
+        assertEquals(1..1, tileItemsInOffsetWindow(700f, 100f, heights, contentPaddingPx = 8f))
     }
 
     @Test fun `window clamps to the strip ends without underflowing or overflowing`() {
@@ -68,7 +62,7 @@ class TileItemsInOffsetWindowTest {
     @Test fun `a window far beyond the strip length covers everything`() {
         val heights = tileItemHeightsPxAt(pages, viewport, 1f, decoder, tilePaddingPx = 8f)
         // A tall viewport (or huge margin) spans the whole strip.
-        assertEquals(0..3, tileItemsInOffsetWindow(1300f, 5000f, heights, contentPaddingPx = 8f))
+        assertEquals(0..3, tileItemsInOffsetWindow(0f, 5000f, heights, contentPaddingPx = 8f))
     }
 
     @Test fun `the selection logic is scale independent - the anchor item stays the same`() {
@@ -77,8 +71,8 @@ class TileItemsInOffsetWindowTest {
         // The zoom commit doubles the absolute offset (base content point 700 -> layout 1400 at 2x);
         // the pure function only consumes heights, so the anchored item must be the same one at both
         // scales and each scale's window must contain its anchor.
-        val anchorAt1 = tileItemIndexAtOffset(700f, heightsAt1, contentPaddingPx = 8f)
-        val anchorAt2 = tileItemIndexAtOffset(1400f, heightsAt2, contentPaddingPx = 8f)
+        val anchorAt1 = tileItemIndexAtOffset(700f, heightsAt1)
+        val anchorAt2 = tileItemIndexAtOffset(1400f, heightsAt2)
         assertEquals(anchorAt1, anchorAt2)
         val windowAt1 = tileItemsInOffsetWindow(700f, 100f, heightsAt1, contentPaddingPx = 8f)
         val windowAt2 = tileItemsInOffsetWindow(1400f, 100f, heightsAt2, contentPaddingPx = 8f)

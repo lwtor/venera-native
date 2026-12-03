@@ -26,6 +26,31 @@ import org.junit.Test
 class ReaderZoomStateTest {
     private val viewport = PageViewport(100, 100)
 
+    @Test fun `layout mapping preserves the page point across different tile counts`() {
+        val fitted = ZoomStrip(listOf(100f, 100f), listOf(100f, 100f), 8f, pagePaddingPx = 4f)
+        val zoomed = ZoomStrip(listOf(100f, 100f, 100f, 100f), listOf(200f, 200f), 8f, pagePaddingPx = 4f)
+
+        // The anchor is halfway into the second page. Page and list padding stay fixed.
+        assertEquals(320f, fitted.mapScreenContentY(170f, zoomed), 0.01f)
+        assertEquals(170f, zoomed.mapScreenContentY(320f, fitted), 0.01f)
+    }
+
+    @Test fun `rebasing a zoomed pinch keeps the visual scale and allows shrinking without a smaller layer`() {
+        val state = ReaderZoomState()
+        state.toggleZoomAt(Offset(75f, 50f), viewport, scrollYPx = 0f)
+        state.rebaseGesture(ZoomCommitPlan(1f, 0f, 0f), translationY = 10f)
+        assertEquals(2f, state.renderScale)
+        assertEquals(-25f, state.gestureOffsetX)
+        assertEquals(10f, state.gestureOffsetY)
+
+        state.updateGesture(Offset(75f, 50f), Offset.Zero, 0.65f, viewport, 300f)
+        assertEquals(1.3f, state.renderScale, 0.001f)
+        assertTrue(abs(state.gestureOffsetX) <= 15.001f)
+        state.updateGesture(Offset(75f, 50f), Offset.Zero, 0.5f, viewport, 300f)
+        assertEquals(1f, state.renderScale)
+        assertEquals(0f, state.gestureOffsetX)
+    }
+
     @Test fun `horizontal pan is ignored at minimum scale so parent scrolling stays available`() {
         val state = ReaderZoomState()
         state.panHorizontal(40f, viewport)
@@ -203,7 +228,7 @@ class ReaderZoomStateTest {
         // Idle: renderScale == 1, so the tile translation equals the committed pan, and Y is 0.
         state.toggleZoomAt(Offset(50f, 50f), viewport, scrollYPx = 0f)
         assertEquals(state.offsetX, state.tileTranslationX, 0.01f)
-        assertEquals(0f, state.tileTranslationY, 0.01f)
+        assertEquals(0f, state.gestureOffsetY, 0.01f)
 
         // Mid-pinch at r=2 with gestureOffsetX=100: the parent scale doubles a child translation,
         // so the tile must apply 50 to keep the on-screen displacement at 100.
@@ -213,75 +238,36 @@ class ReaderZoomStateTest {
         state.updateGesture(Offset(50f, 50f), Offset(100f, 0f), 1f, viewport, contentLayoutHeightPx = 400f)
         assertEquals(100f, state.gestureOffsetX)
         assertEquals(50f, state.tileTranslationX, 0.01f)
-        assertEquals(0f, state.tileTranslationY, 0.01f)
+        assertEquals(0f, state.gestureOffsetY, 0.01f)
     }
 
-    @Test fun `double tap window translation keeps the tap over the same content point at any ratio`() {
-        val tap = Offset(70f, 60f)
-        val committedOffsetX = 30f
-        val centreX = viewport.widthPx / 2f
-        val centreY = viewport.heightPx / 2f
-        listOf(1f, 1.5f, 2f).forEach { ratio ->
-            val v = doubleTapWindowTranslation(tap, viewport, committedOffsetX, ratio)
-            // The transient transform is centre + (p - centre) * r + v; the content point under the
-            // tap at rest is P = (tap.x - committedOffsetX, tap.y), and it must map back to the tap.
-            val mappedX = centreX + (tap.x - committedOffsetX - centreX) * ratio + v.x
-            val mappedY = centreY + (tap.y - centreY) * ratio + v.y
-            assertEquals(tap.x, mappedX, 0.01f)
-            assertEquals(tap.y, mappedY, 0.01f)
-        }
-        // At r=1 the translation equals the committed state, so an animation starts seamless.
-        val start = doubleTapWindowTranslation(tap, viewport, committedOffsetX, 1f)
-        assertEquals(committedOffsetX, start.x, 0.01f)
-        assertEquals(0f, start.y, 0.01f)
-    }
-
-    @Test fun `restore window translation seeds the pre-commit visual and ends at the identity state`() {
-        val tap = Offset(80f, 30f)
-        val oldOffsetX = 40f
-        val oldScale = 2f
-        val centreY = viewport.heightPx / 2f
-
-        // Seed frame (r' = oldScale): pixel-identical to the pre-commit visual — the full committed
-        // pan and the tap anchored vertically, so the backwards tween starts without a jump.
-        val seed = restoreWindowTranslation(tap, viewport, oldOffsetX, oldScale, relativeScale = oldScale)
-        assertEquals(oldOffsetX, seed.x, 0.01f)
-        assertEquals((tap.y - centreY) * (1f - oldScale), seed.y, 0.01f)
-
-        // End frame (r' = 1): exactly the identity state, so clearing the transient is invisible.
-        val end = restoreWindowTranslation(tap, viewport, oldOffsetX, oldScale, relativeScale = 1f)
-        assertEquals(0f, end.x, 0.01f)
-        assertEquals(0f, end.y, 0.01f)
-
-        // Intermediate frames interpolate the pan proportionally to the window slack, so the
-        // translation never exceeds what the transient scale can cover: no letterbox bars.
-        listOf(1.25f, 1.5f, 1.75f).forEach { r ->
-            val window = restoreWindowTranslation(tap, viewport, oldOffsetX, oldScale, r)
-            assertEquals(oldOffsetX * (r - 1f) / (oldScale - 1f), window.x, 0.01f)
-            assertTrue(abs(window.x) <= viewport.widthPx * (r - 1f) / 2f + 0.01f)
-            assertEquals((tap.y - centreY) * (1f - r), window.y, 0.01f)
-        }
-    }
-
-    @Test fun `restore plan round-trips the scroll and applying it lands on the identity state`() {
+    @Test fun `double tap restore rebases from the landed position before the first frame`() = runBlocking {
         val state = ReaderZoomState()
-        val tap = Offset(50f, 60f)
-        val zoomedIn = state.toggleZoomAt(tap, viewport, scrollYPx = 1200f)
-        assertEquals(2460f, zoomedIn.targetScrollYPx)
+        val tap = Offset(75f, 75f)
+        state.toggleZoomAt(tap, viewport, scrollYPx = 0f)
+        val clock = ManualFrameClock()
 
-        // Planning the restore must not touch any state.
-        val plan = state.planRestoreCommit(tap, viewport, scrollYPx = zoomedIn.targetScrollYPx)
-        assertEquals(1f, plan.scale)
-        assertEquals(0f, plan.offsetX)
-        assertEquals(1200f, plan.targetScrollYPx, 0.01f)
-        assertTrue(state.isZoomed)
-        assertEquals(2f, state.scale)
+        val job = launch(clock) {
+            state.animateToggleZoom(
+                tap = tap,
+                viewport = viewport,
+                scrollYPx = 75f,
+                resolveY = { _, _, _ -> ZoomVerticalLanding(scrollY = 0f, screenY = 80f) },
+            )
+        }
+        yield()
 
-        state.applyCommit(plan)
         assertEquals(1f, state.scale)
-        assertEquals(0f, state.offsetX)
-        assertFalse(state.isZoomed)
-        assertFalse(state.isGesturing)
+        assertEquals(2f, state.renderScale)
+        assertEquals(-25f, state.gestureOffsetX)
+        // Viewport centre + (landing point - centre) * 2 + seed translation = original tap.
+        assertEquals(75f, 50f + (80f - 50f) * state.renderScale + state.gestureOffsetY)
+
+        listOf(0L, 100L, 500L).forEach { clock.tick(it * 1_000_000L) }
+        job.join()
+        assertEquals(1f, state.renderScale)
+        assertEquals(0f, state.gestureOffsetX)
+        assertEquals(0f, state.gestureOffsetY)
     }
 
     @Test fun `predicted item heights come from the shared planner and keep anchors stable across scales`() {
@@ -308,11 +294,11 @@ class ReaderZoomStateTest {
 
         val heightsAt1 = tileItemHeightsPxAt(pages, viewport, 1f, decoder, padding)
         val heightsAt2 = tileItemHeightsPxAt(pages, viewport, 2f, decoder, padding)
-        assertEquals(listOf(608f, 608f, 608f, 608f), heightsAt1)
-        assertEquals(listOf(1208f, 1208f, 1208f, 1208f), heightsAt2)
+        assertEquals(listOf(604f, 604f, 604f, 604f), heightsAt1)
+        assertEquals(listOf(1204f, 1204f, 1204f, 1204f), heightsAt2)
         // The prediction is exactly what the layout derives from the same planner's tiles.
         val manual = pages.flatMap { decoder.plan(it, viewport, 1f, continuous = true) }
-            .map { it.displayHeightPx + padding }
+            .map { it.displayHeightPx + padding / 2f }
         assertEquals(manual, heightsAt1)
 
         // The same content point, expressed in the layout of each scale, resolves to the same
@@ -322,7 +308,7 @@ class ReaderZoomStateTest {
         val contentPointAt1 = 700f
         val anchoredAt1 = zoomScrollTarget(contentPointAt1, heightsAt1, padding, viewportHeightPx)
         val anchoredAt2 = zoomScrollTarget(contentPointAt1 * 2f, heightsAt2, padding, viewportHeightPx)
-        // Item 1 (the second tile of page 0) covers content [616, 1224] at 1x and [1216, 2424] at 2x;
+        // Item 1 (the second tile of page 0) covers content [604, 1208] at 1x and [1204, 2408] at 2x;
         // the point at 700/1400 sits inside it at both scales.
         assertEquals(1, anchoredAt1.first)
         assertEquals(anchoredAt1.first, anchoredAt2.first)
@@ -349,6 +335,11 @@ class ReaderZoomStateTest {
         assertEquals(1f, state.renderScale)
     }
 
+    @Test fun `zoom landing includes the position remaining after the list clamps at the end`() {
+        val strip = ZoomStrip(listOf(220f), listOf(220f), 8f, pagePaddingPx = 0f)
+        assertEquals(ZoomVerticalLanding(136f, 94f), strip.resolveLanding(230f, 75f, 100f))
+    }
+
     @Test fun `cancelling the zoom during the prefetch await leaves the transient uncommitted`() {
         runBlocking {
             // A prefetch that never completes pins the animation in the await right before the
@@ -363,7 +354,7 @@ class ReaderZoomStateTest {
                     tap = Offset(75f, 50f),
                     viewport = viewport,
                     scrollYPx = 0f,
-                    contentLayoutHeightPx = 100f,
+                    resolveY = { _, _, _ -> ZoomVerticalLanding(scrollY = 0f, screenY = 43f) },
                     prefetch = {
                         prefetchStarted.complete(Unit)
                         listOf(never)
@@ -381,6 +372,7 @@ class ReaderZoomStateTest {
             assertEquals(2f, state.gestureScale)
             assertEquals(1f, state.scale)
             assertEquals(0f, state.offsetX)
+            assertEquals(-7f, state.gestureOffsetY, 0.01f)
 
             // Cancelling here must rethrow the cancellation at the prefetch await (U-46): a
             // cancelled animation must not run its non-suspending commit calls afterwards.

@@ -44,6 +44,9 @@ interface PageImageDecoder : Closeable {
         offsetYPx: Float,
     ): PageTile = plan(page = page, viewport = viewport, zoom = zoom, continuous = false).first()
 
+    /** Returns an already decoded image without I/O or waiting for a decode. */
+    fun cached(request: PageDecodeRequest): DecodedPageImage? = null
+
     suspend fun decode(request: PageDecodeRequest): DecodedPageImage
 
     /** Decode an image ahead of display so the owning bounded cache can serve the later draw. */

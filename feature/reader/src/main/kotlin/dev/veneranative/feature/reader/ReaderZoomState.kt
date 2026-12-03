@@ -17,9 +17,6 @@ import kotlinx.coroutines.awaitAll
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Tolerance below which a scale is considered unchanged, shared by the window-translation helpers. */
-private const val WINDOW_SCALE_EPSILON = 0.01f
-
 /**
  * Pan and zoom state of the reader viewport.
  *
@@ -33,7 +30,8 @@ private const val WINDOW_SCALE_EPSILON = 0.01f
  * gives smooth finger-following feedback on top of the committed layout; when the gesture ends it is
  * committed back into [scale] / [offsetX] and the list is re-anchored so the content point under the
  * finger stays put. A double tap runs the same transient transform as a short tween
- * ([animateToggleZoom]) and commits it at the end of the animation.
+ * ([animateToggleZoom]). When zooming out, the fitted layout is applied before drawing a smaller
+ * frame so the clipped list layer still covers the viewport.
  *
  * U-44 makes every commit atomic: callers first [planGestureCommit] / [computeCommit] a
  * [ZoomCommitPlan] (pure, no state is written), pre-scroll the list to the anchor using item
@@ -89,10 +87,6 @@ class ReaderZoomState {
     val tileTranslationX: Float
         get() = if (renderScale > TILE_TRANSLATION_EPSILON) gestureOffsetX / renderScale else gestureOffsetX
 
-    /** Vertical counterpart of [tileTranslationX]; zero while idle. */
-    val tileTranslationY: Float
-        get() = if (renderScale > TILE_TRANSLATION_EPSILON) gestureOffsetY / renderScale else gestureOffsetY
-
     fun beginGesture() {
         gestureScale = scale
         gestureOffsetX = offsetX
@@ -121,8 +115,9 @@ class ReaderZoomState {
         val limitX = viewport.widthPx * (gestureScale - 1f) / 2f
         gestureOffsetX = (gestureOffsetX * factor + (centroid.x - pivotX) * (1f - factor) + pan.x)
             .coerceIn(-limitX, limitX)
-        val visualHeight = contentLayoutHeightPx * (gestureScale / scale)
-        val limitY = ((visualHeight - viewport.heightPx) / 2f).coerceAtLeast(0f)
+        // Only the laid-out viewport is guaranteed to be drawn by the lazy list.
+        val drawnHeight = minOf(contentLayoutHeightPx, viewport.heightPx.toFloat()) * renderScale
+        val limitY = ((drawnHeight - viewport.heightPx) / 2f).coerceAtLeast(0f)
         gestureOffsetY = (gestureOffsetY * factor + (centroid.y - pivotY) * (1f - factor) + pan.y)
             .coerceIn(-limitY, limitY)
     }
@@ -139,18 +134,10 @@ class ReaderZoomState {
         anchor: Offset,
         viewport: PageViewport,
         scrollYPx: Float,
+        resolveY: ((Float, Float, Float) -> ZoomVerticalLanding)? = null,
     ): ZoomCommitPlan? {
-        val newScale = gestureScale
-        if (abs(newScale - scale) <= SCALE_EPSILON) return null
-        return computeCommit(
-            newScale = newScale,
-            relativeScale = gestureScale / scale,
-            translationX = gestureOffsetX,
-            translationY = gestureOffsetY,
-            anchor = anchor,
-            viewport = viewport,
-            scrollYPx = scrollYPx,
-        )
+        if (abs(gestureScale - scale) <= SCALE_EPSILON) return null
+        return planLanding(gestureScale, anchor, viewport, scrollYPx, resolveY).plan
     }
 
     /**
@@ -187,27 +174,6 @@ class ReaderZoomState {
         gestureOffsetY = 0f
     }
 
-    /**
-     * Plans the double-tap restore to the fitted size without writing any state.
-     *
-     * The plan is computed against the committed layout with [tap] as the anchor: at the restored
-     * scale the horizontal pan is necessarily 0 (a width-fitted page has no slack), and
-     * [ZoomCommitPlan.targetScrollYPx] keeps the tapped content point at the same screen height.
-     */
-    internal fun planRestoreCommit(
-        tap: Offset,
-        viewport: PageViewport,
-        scrollYPx: Float,
-    ): ZoomCommitPlan = computeCommit(
-        newScale = MIN_SCALE,
-        relativeScale = 1f,
-        translationX = offsetX,
-        translationY = 0f,
-        anchor = tap,
-        viewport = viewport,
-        scrollYPx = scrollYPx,
-    )
-
     /** Toggles between fitted size and 2x zoom, keeping the tapped point under the finger. */
     fun toggleZoomAt(
         tap: Offset,
@@ -228,46 +194,73 @@ class ReaderZoomState {
         return plan.toCommit()
     }
 
-    /**
-     * Animates the double-tap zoom as a transient transform, then commits it to layout.
-     *
-     * Two directions with different commit strategies (U-44):
-     *
-     * - Zoom in: the commit target is computed up front without touching state; the transient
-     *   [renderScale] tweens toward the target ratio while the temporary offsets follow
-     *   [zoomWindowTranslation], which keeps the tapped content point under the tap at every frame.
-     *   At the final ratio the transient values equal the post-commit visual, so [preScroll] +
-     *   [applyCommit] at the end of the animation are seamless and land in one frame — no stale
-     *   scroll frame can jump the page (the U-44 "jump after the animation" defect).
-     * - Restore: the commit happens *first* (with the pre-scroll anchor in the same frame), and the
-     *   tween then plays *backwards* from a seed transient that reproduces the pre-commit visual
-     *   pixel-identically down to the identity state, following [restoreWindowTranslation]. The
-     *   window translation shrinks proportionally with the ratio, so no letterbox bars can appear
-     *   mid-animation (the U-44 "white bars while restoring" defect), and the final frame equals
-     *   the committed state, so clearing the transient is invisible.
-     *
-     * If the coroutine is cancelled mid-animation the transient values stay as they are: a following
-     * gesture commits them atomically ([planGestureCommit] → pre-scroll → [applyCommit]) and
-     * continues from exactly what is on screen instead of snapping back.
-     *
-     * U-45: [prefetch] is called once with the commit plan before the tween starts, so the
-     * target-scale tiles of the post-commit viewport decode in parallel with the 250 ms animation
-     * and the commit frame hits the cache instead of flashing a spinner.
-     */
+    /** Animates between the current visual and the actual landing position of the new layout. */
     internal suspend fun animateToggleZoom(
         tap: Offset,
         viewport: PageViewport,
         scrollYPx: Float,
-        contentLayoutHeightPx: Float,
         preScroll: (ZoomCommitPlan) -> Unit = {},
         prefetch: (ZoomCommitPlan) -> List<Deferred<Unit>> = { emptyList() },
-        onCommit: (ZoomCommit) -> Unit = {},
+        resolveY: ((Float, Float, Float) -> ZoomVerticalLanding)? = null,
     ) {
-        if (isZoomed) {
-            animateRestoreZoom(tap, viewport, scrollYPx, contentLayoutHeightPx, preScroll, onCommit)
-        } else {
-            animateZoomIn(tap, viewport, scrollYPx, contentLayoutHeightPx, preScroll, prefetch, onCommit)
+        val targetScale = if (isZoomed) MIN_SCALE else DOUBLE_TAP_SCALE
+        val landing = planLanding(targetScale, tap, viewport, scrollYPx, resolveY)
+        val plan = landing.plan
+        val jobs = prefetch(plan)
+        val centreY = viewport.heightPx / 2f
+        val rebasing = targetScale < scale
+        if (rebasing) {
+            jobs.awaitAllCancellable()
+            val seedY = tap.y - centreY - (landing.screenY - centreY) * (gestureScale / targetScale)
+            preScroll(plan)
+            rebaseGesture(plan, seedY)
         }
+        val startScale = gestureScale
+        val startX = gestureOffsetX
+        val startY = gestureOffsetY
+        val endX = plan.offsetX
+        val endY = if (rebasing) 0f else {
+            landing.screenY - centreY - (layoutYAt(tap.y, centreY) - centreY) * (targetScale / scale)
+        }
+        Animatable(0f).animateTo(
+            targetValue = 1f,
+            animationSpec = tween(DOUBLE_TAP_ANIMATION_MILLIS, easing = FastOutSlowInEasing),
+        ) {
+            gestureScale = startScale + (targetScale - startScale) * value
+            gestureOffsetX = startX + (endX - startX) * value
+            gestureOffsetY = startY + (endY - startY) * value
+        }
+        if (!rebasing) {
+            jobs.awaitAllCancellable()
+            preScroll(plan)
+        }
+        applyCommit(plan)
+    }
+
+    internal fun planLanding(
+        newScale: Float,
+        anchor: Offset,
+        viewport: PageViewport,
+        scrollYPx: Float,
+        resolveY: ((Float, Float, Float) -> ZoomVerticalLanding)?,
+    ): ZoomLanding {
+        val plan = computeCommit(
+            newScale, renderScale, gestureOffsetX, gestureOffsetY, anchor, viewport, scrollYPx,
+        )
+        val contentY = scrollYPx + layoutYAt(anchor.y, viewport.heightPx / 2f)
+        val vertical = resolveY?.invoke(newScale, contentY, anchor.y)
+            ?: ZoomVerticalLanding(plan.targetScrollYPx, anchor.y)
+        return ZoomLanding(plan.copy(targetScrollYPx = vertical.scrollY), vertical.screenY)
+    }
+
+    private fun layoutYAt(screenY: Float, centreY: Float): Float =
+        (screenY - centreY - gestureOffsetY) / renderScale + centreY
+
+    /** Changes the layout underneath the current zoom without shrinking the clipped list layer. */
+    internal fun rebaseGesture(plan: ZoomCommitPlan, translationY: Float) {
+        scale = plan.scale
+        offsetX = plan.offsetX
+        gestureOffsetY = translationY
     }
 
     /** Single-finger horizontal pan while zoomed; vertical browsing is the list's own scroll. */
@@ -279,117 +272,6 @@ class ReaderZoomState {
 
     /** Drops any transient transform without committing (e.g. the page stopped being current). */
     fun cancelGesture() {
-        gestureScale = scale
-        gestureOffsetX = offsetX
-        gestureOffsetY = 0f
-    }
-
-    /** Zoom-in branch of [animateToggleZoom]: transient tween first, atomic commit at the end. */
-    private suspend fun animateZoomIn(
-        tap: Offset,
-        viewport: PageViewport,
-        scrollYPx: Float,
-        contentLayoutHeightPx: Float,
-        preScroll: (ZoomCommitPlan) -> Unit,
-        prefetch: (ZoomCommitPlan) -> List<Deferred<Unit>>,
-        onCommit: (ZoomCommit) -> Unit,
-    ) {
-        // Anchored against the *current* visual: from rest the transient equals the committed
-        // state (identical inputs to [toggleZoomAt]); a re-tap mid-animation anchors against the
-        // transient visual it interrupted, so the new target stays under the finger.
-        val startRatio = gestureScale / scale
-        val plan = computeCommit(
-            newScale = DOUBLE_TAP_SCALE,
-            relativeScale = startRatio,
-            translationX = gestureOffsetX,
-            translationY = gestureOffsetY,
-            anchor = tap,
-            viewport = viewport,
-            scrollYPx = scrollYPx,
-        )
-        // U-45: decode the target-scale tiles of the post-commit viewport in parallel with the
-        // tween, so the commit frame finds them in the cache instead of flashing a spinner. A
-        // cancelled animation cancels the prefetches with it (see ZoomableCanvas).
-        val prefetchJobs = prefetch(plan)
-        // The committed-layout point under the tap, relative to the viewport centre; the window
-        // translation keeps this point under the tap at every frame of the tween. From rest this
-        // reduces to the U-43 double-tap anchor (see [zoomWindowTranslation]).
-        val centreX = viewport.widthPx / 2f
-        val centreY = viewport.heightPx / 2f
-        val anchorFromCentre = Offset(
-            x = (tap.x - centreX - gestureOffsetX) / startRatio,
-            y = (tap.y - centreY - gestureOffsetY) / startRatio,
-        )
-        // Starting from the current transient ratio lets a re-tap mid-animation continue smoothly;
-        // from rest the ratio is 1 and the first frame equals the idle state.
-        val ratio = Animatable(startRatio)
-        ratio.animateTo(
-            targetValue = plan.scale / scale,
-            animationSpec = tween(DOUBLE_TAP_ANIMATION_MILLIS, easing = FastOutSlowInEasing),
-        ) {
-            val frame = value
-            gestureScale = (scale * frame).coerceIn(MIN_SCALE, MAX_SCALE)
-            val window = zoomWindowTranslation(tap, viewport, anchorFromCentre, frame)
-            gestureOffsetX = window.x.coerceIn(horizontalLimit(viewport, gestureScale))
-            val visualHeight = contentLayoutHeightPx * (gestureScale / scale)
-            val limitY = ((visualHeight - viewport.heightPx) / 2f).coerceAtLeast(0f)
-            gestureOffsetY = window.y.coerceIn(-limitY, limitY)
-        }
-        // The prefetches usually finish inside the tween; awaiting them before the commit keeps the
-        // first committed frame decoded. A failed prefetch is swallowed here — its tile falls back
-        // to its own spinner/retry path — and committing is never delayed by more than the
-        // in-flight decodes (the visual stays on the tween's final frame meanwhile). Cancellation is
-        // rethrown, so a cancelled animation never commits the layout afterwards (U-46).
-        prefetchJobs.awaitAllCancellable()
-        // Atomic commit: the anchor request and the scale mutation land in the same frame, so the
-        // last animated frame (which equals the post-commit visual) is followed directly by the
-        // committed layout — no stale-scroll frame in between (U-44).
-        preScroll(plan)
-        applyCommit(plan)
-        onCommit(plan.toCommit())
-    }
-
-    /** Restore branch of [animateToggleZoom]: atomic commit first, then a backwards tween. */
-    private suspend fun animateRestoreZoom(
-        tap: Offset,
-        viewport: PageViewport,
-        scrollYPx: Float,
-        contentLayoutHeightPx: Float,
-        preScroll: (ZoomCommitPlan) -> Unit,
-        onCommit: (ZoomCommit) -> Unit,
-    ) {
-        val oldScale = scale
-        val oldOffsetX = offsetX
-        val plan = planRestoreCommit(tap, viewport, scrollYPx)
-        // Fix B (U-44): commit FIRST — pre-scroll anchor and scale mutation in one frame — then
-        // animate the transient from a seed that reproduces the pre-commit visual exactly.
-        preScroll(plan)
-        applyCommit(plan)
-        onCommit(plan.toCommit())
-        // Seed the transient: renderScale == oldScale over the new (1x) layout and the window
-        // translation of [restoreWindowTranslation] reproduces the pre-commit visual pixel for
-        // pixel, so the first animated frame continues seamlessly from what was on screen.
-        gestureScale = oldScale
-        gestureOffsetX = oldOffsetX
-        gestureOffsetY = (tap.y - viewport.heightPx / 2f) * (1f - oldScale)
-        val ratio = Animatable(oldScale)
-        ratio.animateTo(
-            targetValue = MIN_SCALE,
-            animationSpec = tween(DOUBLE_TAP_ANIMATION_MILLIS, easing = FastOutSlowInEasing),
-        ) {
-            val frame = value
-            gestureScale = frame.coerceIn(MIN_SCALE, MAX_SCALE)
-            val window = restoreWindowTranslation(tap, viewport, oldOffsetX, oldScale, frame)
-            gestureOffsetX = window.x.coerceIn(horizontalLimit(viewport, gestureScale))
-            // [contentLayoutHeightPx] was measured in the pre-commit (oldScale) layout; the
-            // transient visual height at frame r' is that height converted to the 1x layout,
-            // then scaled by r'.
-            val visualHeight = contentLayoutHeightPx * frame / oldScale
-            val limitY = ((visualHeight - viewport.heightPx) / 2f).coerceAtLeast(0f)
-            gestureOffsetY = window.y.coerceIn(-limitY, limitY)
-        }
-        // The final frame already equals the committed state; settling explicitly keeps the
-        // invariant that an idle [ReaderZoomState] never carries a transient.
         gestureScale = scale
         gestureOffsetX = offsetX
         gestureOffsetY = 0f
@@ -461,6 +343,50 @@ class ReaderZoomState {
 
 /** Result of committing a zoom: the new layout scale and the scroll offset that preserves the anchor. */
 data class ZoomCommit(val scale: Float, val targetScrollYPx: Float)
+
+internal data class ZoomVerticalLanding(val scrollY: Float, val screenY: Float)
+
+internal data class ZoomLanding(val plan: ZoomCommitPlan, val screenY: Float)
+
+/**
+ * Measured zoom geometry. The source point is relative to a page's image, independent of how
+ * many tiles the decoder uses at either scale. Page and list padding have their own coordinates.
+ */
+internal class ZoomStrip(
+    val itemHeights: List<Float>,
+    private val imageHeights: List<Float>,
+    val contentPaddingPx: Float,
+    private val pagePaddingPx: Float,
+) {
+    val height = itemHeights.sum() + 2 * contentPaddingPx
+
+    fun mapScreenContentY(contentY: Float, target: ZoomStrip): Float {
+        var sourceTop = contentPaddingPx
+        var targetTop = target.contentPaddingPx
+        for (index in imageHeights.indices) {
+            val imageHeight = imageHeights[index]
+            val targetHeight = target.imageHeights[index]
+            val imageTop = sourceTop + pagePaddingPx
+            val imageBottom = imageTop + imageHeight
+            val targetImageTop = targetTop + target.pagePaddingPx
+            if (contentY <= imageTop) return targetImageTop + (contentY - imageTop)
+            if (contentY <= imageBottom) {
+                return targetImageTop + (contentY - imageTop) / imageHeight * targetHeight
+            }
+            sourceTop = imageBottom + pagePaddingPx
+            targetTop = targetImageTop + targetHeight + target.pagePaddingPx
+        }
+        return targetTop + (contentY - sourceTop)
+    }
+
+    fun resolveLanding(mappedContentY: Float, anchorY: Float, viewportHeight: Float): ZoomVerticalLanding {
+        val scrollY = (mappedContentY - anchorY)
+            .coerceIn(0f, (height - viewportHeight).coerceAtLeast(0f))
+            .roundToInt()
+            .toFloat()
+        return ZoomVerticalLanding(scrollY, mappedContentY - scrollY)
+    }
+}
 
 /**
  * A fully resolved zoom commit plan, produced without writing any state.
@@ -546,97 +472,6 @@ internal fun absoluteScrollOffsetPx(
     firstVisibleOffsetPx: Int,
     itemHeightsPx: List<Float>,
 ): Float = itemHeightsPx.take(firstVisibleIndex.coerceAtLeast(0)).sum() - firstVisibleOffsetPx
-
-/**
- * The transient window translation that keeps [tap] over the same content point at [relativeScale].
- *
- * The transient transform maps a committed-layout point `p` to `centre + (p - centre) * r + v`. The
- * content point under the tap is expressed as [anchorFromCentre] — its committed-layout position
- * relative to the viewport centre — and requiring `S_r(P) = tap` yields the two formulas below.
- * This is the generalised form of the double-tap anchor: when the animation starts from rest the
- * anchor reduces to the U-43 double-tap case (see [doubleTapWindowTranslation]); when it continues
- * from an interrupted transient the anchor is recovered from that transient, so a re-tap mid
- * animation keeps the new target under the finger at every frame. Pure so tests can assert the
- * anchor invariant directly; clamping to the gesture window happens at the call site.
- */
-internal fun zoomWindowTranslation(
-    tap: Offset,
-    viewport: PageViewport,
-    anchorFromCentre: Offset,
-    relativeScale: Float,
-): Offset = Offset(
-    x = (tap.x - viewport.widthPx / 2f) - anchorFromCentre.x * relativeScale,
-    y = (tap.y - viewport.heightPx / 2f) - anchorFromCentre.y * relativeScale,
-)
-
-/**
- * The transient window translation that keeps [tap] over the same content point at [relativeScale],
- * for a double-tap animation that starts from the committed state.
- *
- * The transient transform maps a committed-layout point `p` to `centre + (p - centre) * r + v`, and
- * the content point under the tap at `r = 1` is `P = (tap.x - committedOffsetXPx, tap.y)`. This is
- * [zoomWindowTranslation] with the anchor recovered from the committed state; at `r = 1` the result
- * is `(committedOffsetXPx, 0)` — exactly the idle tile translation — so an animation starting from
- * rest begins continuous with the committed state; at the final ratio it equals the post-commit
- * visual, so the commit is seamless. Pure so tests can assert the anchor invariant directly;
- * clamping to the gesture window happens at the call site.
- */
-internal fun doubleTapWindowTranslation(
-    tap: Offset,
-    viewport: PageViewport,
-    committedOffsetXPx: Float,
-    relativeScale: Float,
-): Offset {
-    val centreX = viewport.widthPx / 2f
-    val centreY = viewport.heightPx / 2f
-    return zoomWindowTranslation(
-        tap = tap,
-        viewport = viewport,
-        anchorFromCentre = Offset(
-            x = tap.x - committedOffsetXPx - centreX,
-            y = tap.y - centreY,
-        ),
-        relativeScale = relativeScale,
-    )
-}
-
-/**
- * The transient window translation for the U-44 double-tap *restore*: the layout has already been
- * committed to the fitted size (1x) and [relativeScale] `r'` is the absolute ratio of the transient
- * over that new layout, tweening from [oldScale] down to 1.
- *
- * - Horizontal: the pre-commit pan [oldCommittedOffsetXPx] must shrink to 0 in proportion to the
- *   window slack, `v_x(r') = offsetX_old * (r' - 1) / (oldScale - 1)`. At the seed `r' = oldScale`
- *   this reproduces the pre-commit visual pixel for pixel (the committed-layout point under the tap
- *   maps back to its old screen position); at `r' = 1` it is exactly 0 — the identity state — so
- *   clearing the transient is invisible. Because `|offsetX_old| <= w(oldScale - 1) / 2`, the
- *   interpolation satisfies `|v_x(r')| <= w(r' - 1) / 2` at every frame: the translation never
- *   exceeds what the transient scale can cover, so no letterbox bars can appear mid-animation.
- * - Vertical: the tapped content point is anchored by the commit
- *   (`layoutY - targetScroll = tap.y`), so `v_y(r') = (tap.y - centreY) * (1 - r')` keeps it under
- *   the tap at every frame.
- *
- * The horizontal anchor drifts towards its natural width-fitted position as `r' -> 1`; that is
- * expected, since a width-fitted page has no horizontal freedom. Pure so tests can assert the
- * invariants directly; clamping to the gesture window happens at the call site.
- */
-internal fun restoreWindowTranslation(
-    tap: Offset,
-    viewport: PageViewport,
-    oldCommittedOffsetXPx: Float,
-    oldScale: Float,
-    relativeScale: Float,
-): Offset {
-    val windowX = if (abs(oldScale - 1f) > WINDOW_SCALE_EPSILON) {
-        oldCommittedOffsetXPx * (relativeScale - 1f) / (oldScale - 1f)
-    } else {
-        0f
-    }
-    return Offset(
-        x = windowX,
-        y = (tap.y - viewport.heightPx / 2f) * (1f - relativeScale),
-    )
-}
 
 /** Remembered per page so every page keeps its own pan and zoom. */
 @Composable

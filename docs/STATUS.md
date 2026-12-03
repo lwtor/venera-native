@@ -2,6 +2,15 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-48 阅读器双击与双指缩放连续性（DONE）
+
+- 双击放大与还原共用补间。点击位置按漫画页内坐标跨倍率映射，动画使用列表取整、限位后的实际落点，同一次重测同时应用倍率和滚动位置。
+- 固定间距只保留在页与页之间，瓦片数量变化不再改变页内间距。缩放只预解码落点视口实际可见的瓦片，命中图片缓存时可以在布局切换首帧直接绘制。
+- 放大后双指向内捏合，先以当前画面为起点切到适宽布局，再缩小至手势目标倍率。裁切后的列表层全程保持至少 1 倍，避免缩小时从四周露出背景。
+- JDK 17：`:app:assembleDebug :feature:reader:testDebugUnitTest --tests '*ReaderZoomStateTest' --tests '*TileItemsInOffsetWindowTest' :feature:reader:compileDebugAndroidTestKotlin :app:assembleRelease`（加 `--no-configuration-cache`）成功。25 项定向单测通过，覆盖页内坐标、列表末端限位、动画停止位置、手势切换与预取取消。Android 测试仅编译。
+- Release Lint Vital 和签名校验通过。APK 包名 `dev.veneranative`，版本 2.13.9 / 2013009。真机帧率和冷缓存时的捏合切换效果待验收。
+- 决策见 [ADR-0004 §11.7](adr/0004-large-image-strategy.md#117-缩放锚点与裁切视口2026-12-03u-48)。发布见 [v2.13.9](https://github.com/lwtor/venera-native/releases/tag/v2.13.9)。
+
 ## U-47 LazyList 坐标系语义修复：双击放大提交后内容向上跳 ≈8dp（DONE）
 
 - 用户反馈（U-46 真机走查）：双击放大提交后内容向上跳一下，幅度 ≈8dp（≈22px），方向性明确；还原方向无感知。
@@ -787,7 +796,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.8（versionCode 2013008），对应 U-47；2.13.7 是上一个正式发布版本。
+- 应用版本：2.13.9（versionCode 2013009），对应 U-48；2.13.8 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

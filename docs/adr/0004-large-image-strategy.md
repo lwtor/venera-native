@@ -297,3 +297,11 @@ WorkManager 2.12.0 的 `work-testing` 工件在当前镜像缺失，与工具链
 - 修正内容：`absoluteScrollOffsetPx = Σbefore − offset`（删除 padding 参数）；`zoomScrollTarget` cursor 从 0 起（落点 = Σbefore(i) + o，padding 仅参与可滚范围 clamp）；`tileItemIndexAtOffset` cursor 同步从 0 起（预取窗口与锚点共用坐标系）；U-45 的 `alreadyAnchored` padding 项回退为 `|offset + o| ≤ 1`（U-45 误判 offset 含 padding）。
 - 回归防线：往返不变量测试——`zoomScrollTarget(T) → (i,o) → 落点 Σbefore(i)+o == clamp(T)` 且 `absoluteScrollOffsetPx(i, −o) == 落点`（互逆）；computeCommit 锚点不变量 `2(s + tap.y) − target == tap.y`（newScale=2，对 scroll×tap.y 多组取值）。
 - 已知限制：锚点落点存在 `roundToInt` 取整误差（≤0.5px），不可感知。
+
+
+### 11.7 缩放锚点与裁切视口（2026-12-03，U-48）
+
+- 状态：Accepted。滚动坐标沿用 §11.6。手势的屏幕坐标先还原成列表中的页面坐标，保留前导 padding 和页间间距，再按页内图像高度映射到目标倍率。瓦片间距只放在页面首尾，避免倍率变化导致页内新开空隙。
+- 双击补间以目标列表取整和限位后的实际落点为终点。还原先应用低倍率布局并由实际落点反算动画起点。缩放提交由一次 `requestScrollToItem` 和倍率变更完成，去掉第二次滚动校正。
+- 捏合首次缩到低于已提交倍率时，以适宽布局为底层，按锚点重建当前视觉倍率和平移，再处理手势。横向平移仍在列表内部，纵向变换跟随列表层并由固定视口裁切。正常触控下列表层倍率始终至少为 1。
+- 目标视口瓦片共享布置与预取计划。预取由当前缩放协程管理，缓存命中可同步交给首帧渲染，解码失败仍按瓦片的重试路径处理。
