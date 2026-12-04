@@ -153,8 +153,8 @@ dependencies {
     implementation(project(":data:search"))
     implementation(project(":data:settings"))
     implementation(project(":data:source"))
-    // The assembly layer pairs the self-update service with the shared HTTP client (ADR-0017).
-    implementation(project(":data:update"))
+    // The assembly layer pairs the self-update SDK with the shared HTTP client (ADR-0017, U-48).
+    implementation(libs.cuculus.update)
     implementation(project(":feature:details"))
     implementation(project(":feature:backup"))
     implementation(project(":feature:profile"))

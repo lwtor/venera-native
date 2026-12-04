@@ -50,6 +50,18 @@
 - 应用无法感知安装是否真正完成，UI 只能提示"已打开系统安装页面"。
 - 匿名 API 限额、GitHub 不可达等都会表现为"暂时无法连接"，属预期降级。
 
+## 修订三（2026-12-03，U-51）
+
+本地 `:data:update` 实现抽取为上游库 `io.github.lwtor:cuculus-update:1.1.1`（Maven Central），本仓库以坐标依赖回归，删除模块与相似实现。决策与理由：
+
+- **库即本仓库实现的上游化**：API 与 `SelfUpdateGateway` 几乎 1:1（`UpdateGateway`：check/cachedApk/rememberDownloadedApk/downloadInForeground/observeForegroundProgress/cancelForegroundDownload/download/install），迁移是接线替换而非重写。
+- **版本解析**：`ReleaseVersionResolver.Or(AssetNameSuffix(), TagScheme())`——asset 名尾数字（`venera-native-vX.Y.Z-<versionCode>.apk` → versionCode）为主，tag `vX.Y.Z` 为回退。**资产命名契约不变**，`docs/release.md` 发布流程无需改动。
+- **HTTP 注入**：`Updater.create(..., httpClient = 共享 OkHttpClient)` 取代原 `UpdateEnvironment.configure` 进程级钩子；库内部会发布给前台 Worker（WorkerHttp），更新下载与漫画源共享同一代理/DNS 配置。
+- **启动预取**：`updater.checkAndPrefetch(installedVersionCode)` 语义与原实现一致（吞掉瞬时网络失败，CE 除外；`UpdateStatus` 驱动徽标），仍在图内 IO scope。
+- **Manifest 收缩**：库 manifest 自动合并 REQUEST_INSTALL_PACKAGES、FOREGROUND_SERVICE(_DATA_SYNC)、POST_NOTIFICATIONS、SystemForegroundService 与 FileProvider（authority 默认 `${applicationId}.updater`）；消费方声明全部删除。保留应用自己的 `INTERNET`/`ACCESS_NETWORK_STATE`（漫画源网络栈自用）与 `POST_NOTIFICATIONS`（`:data:download` 通知自用）。
+- **已知迁移代价（一次性）**：FileProvider authority 从 `dev.veneranative.selfupdate` 变为 `dev.veneranative.updater`；缓存目录随库 scope 约定变为 `cacheDir/updater/self_update`，SharedPreferences 键亦随 scope——已下载未安装的旧 APK 缓存失效一次，下次检查重新下载。
+- 404 判别保留：库 `ReleaseApiException(statusCode, message)` 与原 `GitHubReleaseException` 同形，About 页 404→NO_RELEASE 的错误映射不变。
+
 ## 替代方案
 
 - 跳转浏览器下载：用户明确否决，要求全自动。

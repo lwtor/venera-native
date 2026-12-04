@@ -2,6 +2,18 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-51 自更新迁移到 cuculus-update 库（DONE）
+
+- 迁移：GitHub Release 自更新从本地 `:data:update` 模块切换到 Maven Central 库 `io.github.lwtor:cuculus-update:1.1.1`（该库即从本仓库 `:data:update` 抽取的上游版本），本地不再保留相似实现。
+- 迁移映射（以库 1.1.1 源码逐一核对字段名）：`SelfUpdateGateway`→`UpdateGateway`（`checkForUpdate`→`check`、`observeDownloadProgress`→`observeForegroundProgress`、`cancelDownload`→`cancelForegroundDownload`，新增 `rememberDownloadedApk`/`cachedApk` 已在接口上）；`SelfUpdateCheck`→`UpdateCheck`（`NoInstallableApk`→`NoInstallableAsset`；`UpToDate` 确认携带 `release`+`asset`，强制重下载逻辑保留）；`GitHubRelease`→`ReleaseInfo`、`GitHubReleaseAsset`→`ReleaseAsset`（字段名逐一相同）；`ApkInstallResult`→`InstallResult`（`Failure` 带 message）；404 判别确认保留——库 `ReleaseApiException(statusCode, message)`，`problemOf` 的 404→NO_RELEASE 映射不变。
+- 接线：`AppGraph` 用 `Updater.create(application, UpdaterConfig(owner="lwtor", repository="venera-native", fileProviderAuthority="$packageName.updater", versionResolver=ReleaseVersionResolver.Or(AssetNameSuffix(), TagScheme())), httpClient=共享 OkHttpClient)`（替代 `UpdateEnvironment.configure` + `SelfUpdateService`，共享代理/DNS 配置经 create 参数注入 Worker）；`checkAndPrefetch` 仍在图内 IO scope 启动（库语义：不抛异常、CE 除外）；AppRoot 徽标收集 `updater.status`（`UpdateAvailable|Downloaded`）；`:feature:profile` 以 `UpdateGateway` 接口传入保持 JVM 可测。
+- 删码：`git rm -r data/update`（10 主源文件 + 4 测试 + build 文件）、`SelfUpdateConfiguration.kt`；全仓库 grep 确认无 `dev.veneranative.data.update` 残留引用。version catalog 中 `okhttp-mockwebserver`/`androidx-work-testing` 经 grep 确认被 `:core:image`/`:source:*`/`:data:download` 使用，保留不删。
+- Manifest 清理：删除本地 FileProvider（authority `dev.veneranative.selfupdate`）与 `file_paths.xml`、`REQUEST_INSTALL_PACKAGES`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`（库 manifest 自动合并）；**保留** `POST_NOTIFICATIONS`（`:data:download` 通知在用，库合并不能覆盖此用途）与 `INTERNET`/`ACCESS_NETWORK_STATE`（漫画源网络栈自用）。
+- 版本号 U-51 说明：派发编号 U-48 与既有 STATUS 条目冲突（U-48/49/50 已被阅读器修复占用），按任务序列顺延为 U-51。
+- 验证（真实执行）：`JAVA_HOME=<JDK17> ./gradlew.bat :app:assembleDebug` BUILD SUCCESSFUL；`:feature:profile:test` BUILD SUCCESSFUL（`AboutViewModelTest` 13/13、`ProfileViewModelTest` 4/4，FakeGateway 改实现库 `UpdateGateway` 断言全过）；`:app:assembleRelease` BUILD SUCCESSFUL（Release Lint Vital + 签名校验通过）；`git diff --check` 无空白错误；被改文件全部 `w/lf`。
+- 风险：FileProvider authority 从 `dev.veneranative.selfupdate` 变为库默认 `dev.veneranative.updater`；缓存目录/SharedPreferences 键随库 scope 约定变化（`cacheDir/updater/self_update`）——已下载但未安装的旧 APK 缓存失效一次，属一次性可接受。
+- 决策与理由见 `docs/adr/0017-github-release-self-update.md` 修订三；版本升至 2.13.12（versionCode 2_013_012）。
+
 ## U-50 恢复放大后的双轴拖动（DONE）
 
 - U-49 按起手方向接管拖动，限制了斜向移动。放大时，同一次单指拖动现在用水平分量平移图片、用纵向分量滚动列表，可在手势期间自由改变方向。
@@ -811,7 +823,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.11（versionCode 2013011），对应 U-50；2.13.10 是上一个正式发布版本。
+- 应用版本：2.13.12（versionCode 2013012），对应 U-51；2.13.11 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

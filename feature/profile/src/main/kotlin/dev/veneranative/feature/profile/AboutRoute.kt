@@ -19,13 +19,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.veneranative.data.update.SelfUpdateGateway
+import dev.cuculus.update.UpdateGateway
 
 data class InstalledAppInfo(val versionName: String, val versionCode: Long)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AboutRoute(info: InstalledAppInfo, gateway: SelfUpdateGateway, onBack: () -> Unit) {
+fun AboutRoute(info: InstalledAppInfo, gateway: UpdateGateway, onBack: () -> Unit) {
     val model: AboutViewModel = viewModel { AboutViewModel(gateway, info.versionCode) }
     val state by model.state.collectAsStateWithLifecycle()
     AboutScreen(info, state, model::onAction, onBack)

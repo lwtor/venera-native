@@ -70,8 +70,9 @@ import dev.veneranative.core.model.SplitPreferenceRepository
 import dev.veneranative.data.settings.DefaultScreenPreferenceRepository
 import dev.veneranative.data.settings.DefaultSplitPreferenceRepository
 import dev.veneranative.data.settings.ScreenPreferenceRepository
-import dev.veneranative.data.update.SelfUpdateService
-import dev.veneranative.data.update.UpdateEnvironment
+import dev.cuculus.update.ReleaseVersionResolver
+import dev.cuculus.update.Updater
+import dev.cuculus.update.UpdaterConfig
 import dev.veneranative.data.local.LocalComicRepository
 import dev.veneranative.data.source.DefaultSourceRepository
 import dev.veneranative.data.source.SourceLoginOutcome
@@ -125,9 +126,6 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
     private val localOfflineReaderLog =
         if (debugNetworkTraceEnabled) LocalOfflineReaderLog(getApplication<android.app.Application>().filesDir) else null
     init {
-        // The self-update download runs in a WorkManager worker that may outlive any screen; it
-        // reaches the shared client through this process-wide hook rather than a captured graph.
-        UpdateEnvironment.configure(httpClient)
         if (debugNetworkTraceEnabled) {
             val selectedProxy = runCatching {
                 host.networkProxySelector.select(URI("https://komiic.com")).firstOrNull()
@@ -178,14 +176,28 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
         sourceRepository.revision.collect { refreshComicSourceNames() }
     }
     val sourceCatalogRepository = HttpSourceCatalogRepository(httpClient)
-    val selfUpdateService = SelfUpdateService(
-        getApplication(), httpClient, SelfUpdateConfiguration.REPOSITORY_OWNER, SelfUpdateConfiguration.REPOSITORY_NAME,
-        SelfUpdateConfiguration.FILE_PROVIDER_AUTHORITY,
+    // Self-update via the cuculus-update SDK (U-48: the former :data:update extracted upstream).
+    // The shared HTTP client keeps the update download behind the same proxy/DNS configuration as
+    // the rest of the app; the FileProvider authority matches the authority merged from the
+    // library manifest; the version resolver reads the versionCode from the release asset name and
+    // falls back to the vX.Y.Z tag scheme (ADR-0017).
+    val updater = Updater.create(
+        getApplication(),
+        UpdaterConfig(
+            owner = "lwtor",
+            repository = "venera-native",
+            fileProviderAuthority = "${getApplication<android.app.Application>().packageName}.updater",
+            versionResolver = ReleaseVersionResolver.Or(
+                ReleaseVersionResolver.AssetNameSuffix(),
+                ReleaseVersionResolver.TagScheme(),
+            ),
+        ),
+        httpClient = httpClient,
     )
     init {
         // Check for updates once at startup and prefetch the APK in the background. The profile
-        // badge observes `selfUpdateService.updateStatus`, so a discovered update shows up without
-        // the user opening the About screen.
+        // badge observes `updater.status`, so a discovered update shows up without the user opening
+        // the About screen. checkAndPrefetch never throws (it swallows transient network failures).
         scope.launch {
             val installedVersionCode = runCatching {
                 val app = getApplication<android.app.Application>()
@@ -193,7 +205,7 @@ class AppGraph(application: android.app.Application) : androidx.lifecycle.Androi
                 val info = app.packageManager.getPackageInfo(app.packageName, 0)
                 PackageInfoCompat.getLongVersionCode(info)
             }.getOrNull() ?: return@launch
-            selfUpdateService.checkAndPrefetch(installedVersionCode)
+            updater.checkAndPrefetch(installedVersionCode)
         }
     }
     val catalog = DefaultComicCatalog(

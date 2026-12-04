@@ -59,6 +59,9 @@ androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref =
 androidx-room-testing = { module = "androidx.room:room-testing", version.ref = "room" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+# Self-update SDK extracted from the former :data:update module (ADR-0017, U-48). The asset naming
+# contract stays `venera-native-vX.Y.Z-<versionCode>.apk`.
+cuculus-update = { module = "io.github.lwtor:cuculus-update", version = "1.1.1" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
 # Owned JavaScript engine (ADR-0008). The JVM artifact exists so engine contract tests can run
 # without a device; the version is pinned deliberately and is upgraded only with contract tests.

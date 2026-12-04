@@ -1,11 +1,12 @@
 package dev.veneranative.feature.profile
 
-import dev.veneranative.data.update.ApkInstallResult
-import dev.veneranative.data.update.GitHubRelease
-import dev.veneranative.data.update.GitHubReleaseAsset
-import dev.veneranative.data.update.GitHubReleaseException
-import dev.veneranative.data.update.SelfUpdateCheck
-import dev.veneranative.data.update.SelfUpdateGateway
+import dev.cuculus.update.InstallResult
+import dev.cuculus.update.ReleaseApiException
+import dev.cuculus.update.ReleaseAsset
+import dev.cuculus.update.ReleaseInfo
+import dev.cuculus.update.UpdateCheck
+import dev.cuculus.update.UpdateGateway
+import dev.cuculus.update.UpdateProgress
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -26,13 +27,13 @@ class AboutViewModelTest {
     @After fun cleanup() { Dispatchers.resetMain() }
 
     @Test fun checkingPhaseIsPublishedInTheTapFrame() = runTest(dispatcher) {
-        val model = AboutViewModel(FakeGateway(check = SelfUpdateCheck.UpToDate(RELEASE, APK)), 1_005_000, dispatcher)
+        val model = AboutViewModel(FakeGateway(check = UpdateCheck.UpToDate(RELEASE, APK)), 1_005_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         assertEquals(AboutUpdatePhase.CHECKING, model.state.value.phase)
     }
 
     @Test fun checkDownloadsImmediatelyAndStopsAtReady() = runTest(dispatcher) {
-        val gateway = FakeGateway(check = SelfUpdateCheck.Available(RELEASE, APK, 1_006_000))
+        val gateway = FakeGateway(check = UpdateCheck.Available(RELEASE, APK, 1_006_000))
         val model = AboutViewModel(gateway, installedVersionCode = 1_005_000, workerDispatcher = dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
@@ -50,7 +51,7 @@ class AboutViewModelTest {
     }
 
     @Test fun checkReportsUpToDate() = runTest(dispatcher) {
-        val model = AboutViewModel(FakeGateway(check = SelfUpdateCheck.UpToDate(RELEASE, APK)), 1_005_000, dispatcher)
+        val model = AboutViewModel(FakeGateway(check = UpdateCheck.UpToDate(RELEASE, APK)), 1_005_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
         assertEquals(AboutUpdatePhase.IDLE, model.state.value.phase)
@@ -61,7 +62,7 @@ class AboutViewModelTest {
     }
 
     @Test fun forceDownloadFromUpToDateDownloadsThenWaitsForInstall() = runTest(dispatcher) {
-        val gateway = FakeGateway(check = SelfUpdateCheck.UpToDate(RELEASE, APK))
+        val gateway = FakeGateway(check = UpdateCheck.UpToDate(RELEASE, APK))
         val model = AboutViewModel(gateway, 1_006_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
@@ -79,7 +80,7 @@ class AboutViewModelTest {
 
     @Test fun checkMapsMissingReleaseAndNetworkErrorsToDistinctProblems() = runTest(dispatcher) {
         val missing = AboutViewModel(
-            FakeGateway(check = GitHubReleaseException(404, "no published release")), 1_005_000, dispatcher,
+            FakeGateway(check = ReleaseApiException(404, "no published release")), 1_005_000, dispatcher,
         )
         missing.onAction(AboutAction.CheckForUpdate)
         runCurrent()
@@ -95,14 +96,14 @@ class AboutViewModelTest {
     }
 
     @Test fun checkMapsReleaseWithoutUsableApkToProblem() = runTest(dispatcher) {
-        val model = AboutViewModel(FakeGateway(check = SelfUpdateCheck.NoInstallableApk), 1_005_000, dispatcher)
+        val model = AboutViewModel(FakeGateway(check = UpdateCheck.NoInstallableAsset), 1_005_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
         assertEquals(AboutUpdateProblem.NO_INSTALLABLE_APK, model.state.value.problem)
     }
 
     @Test fun installButtonLaunchesTheInstallerFromTheReadyApk() = runTest(dispatcher) {
-        val gateway = FakeGateway(check = SelfUpdateCheck.Available(RELEASE, APK, 1_006_000))
+        val gateway = FakeGateway(check = UpdateCheck.Available(RELEASE, APK, 1_006_000))
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
@@ -114,7 +115,7 @@ class AboutViewModelTest {
     }
 
     @Test fun installWithoutADownloadedApkIsIgnored() = runTest(dispatcher) {
-        val gateway = FakeGateway(check = SelfUpdateCheck.UpToDate(RELEASE, APK))
+        val gateway = FakeGateway(check = UpdateCheck.UpToDate(RELEASE, APK))
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
         model.onAction(AboutAction.InstallUpdate)
         runCurrent()
@@ -124,7 +125,7 @@ class AboutViewModelTest {
 
     @Test fun aCachedApkGoesStraightToReadyWithoutDownloading() = runTest(dispatcher) {
         val cached = File("cached.apk")
-        val gateway = FakeGateway(check = SelfUpdateCheck.Available(RELEASE, APK, 1_006_000), cachedFile = cached)
+        val gateway = FakeGateway(check = UpdateCheck.Available(RELEASE, APK, 1_006_000), cachedFile = cached)
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
@@ -135,7 +136,7 @@ class AboutViewModelTest {
 
     @Test fun downloadFailureKeepsTheReleaseSoRetryCanResume() = runTest(dispatcher) {
         val gateway = FakeGateway(
-            check = SelfUpdateCheck.Available(RELEASE, APK, 1_006_000),
+            check = UpdateCheck.Available(RELEASE, APK, 1_006_000),
             downloadError = java.io.IOException("reset"),
         )
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
@@ -156,8 +157,8 @@ class AboutViewModelTest {
 
     @Test fun installFailureReturnsToReadySoTheButtonCanRetry() = runTest(dispatcher) {
         val gateway = FakeGateway(
-            check = SelfUpdateCheck.Available(RELEASE, APK, 1_006_000),
-            installResult = ApkInstallResult.Failure("no installer available"),
+            check = UpdateCheck.Available(RELEASE, APK, 1_006_000),
+            installResult = InstallResult.Failure("no installer available"),
         )
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
         model.onAction(AboutAction.CheckForUpdate)
@@ -168,7 +169,7 @@ class AboutViewModelTest {
         assertEquals(AboutUpdateProblem.INSTALL, model.state.value.problem)
         assertNotNull(model.state.value.downloadedApk)
 
-        gateway.installResult = ApkInstallResult.Launched
+        gateway.installResult = InstallResult.Launched
         model.onAction(AboutAction.InstallUpdate)
         runCurrent()
         assertEquals(AboutUpdatePhase.INSTALLED, model.state.value.phase)
@@ -178,7 +179,7 @@ class AboutViewModelTest {
     @Test fun cancelDuringDownloadResetsAndAllowsRechecking() = runTest(dispatcher) {
         val gate = CompletableDeferred<Unit>()
         val gateway = FakeGateway(
-            check = SelfUpdateCheck.Available(RELEASE, APK, 1_006_000),
+            check = UpdateCheck.Available(RELEASE, APK, 1_006_000),
             downloadGate = gate,
         )
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
@@ -193,14 +194,14 @@ class AboutViewModelTest {
         assertNull(model.state.value.release)
         assertFalse(model.state.value.upToDate)
 
-        gateway.check = SelfUpdateCheck.UpToDate(RELEASE, APK)
+        gateway.check = UpdateCheck.UpToDate(RELEASE, APK)
         model.onAction(AboutAction.CheckForUpdate)
         runCurrent()
         assertTrue(model.state.value.upToDate)
     }
 
     @Test fun startDownloadWithoutAKnownApkIsIgnored() = runTest(dispatcher) {
-        val gateway = FakeGateway(check = SelfUpdateCheck.UpToDate(RELEASE, APK))
+        val gateway = FakeGateway(check = UpdateCheck.UpToDate(RELEASE, APK))
         val model = AboutViewModel(gateway, 1_005_000, dispatcher)
         model.onAction(AboutAction.StartDownload)
         runCurrent()
@@ -209,13 +210,13 @@ class AboutViewModelTest {
     }
 
     private companion object {
-        val APK = GitHubReleaseAsset(
+        val APK = ReleaseAsset(
             name = "venera-native-v1.6.0-1006000.apk",
             downloadUrl = "https://example.com/venera-native-v1.6.0-1006000.apk",
             sizeBytes = 3072,
             contentType = "application/vnd.android.package-archive",
         )
-        val RELEASE = GitHubRelease(
+        val RELEASE = ReleaseInfo(
             tagName = "v1.6.0",
             name = "Venera Native 1.6.0",
             notes = "Self-updates.",
@@ -226,11 +227,11 @@ class AboutViewModelTest {
 
     private class FakeGateway(
         var check: Any,
-        var installResult: ApkInstallResult = ApkInstallResult.Launched,
+        var installResult: InstallResult = InstallResult.Launched,
         var downloadError: Exception? = null,
         var cachedFile: File? = null,
         var downloadGate: CompletableDeferred<Unit>? = null,
-    ) : SelfUpdateGateway {
+    ) : UpdateGateway {
         var checks = 0
         var installs = 0
         var foregroundDownloads = 0
@@ -238,33 +239,35 @@ class AboutViewModelTest {
 
         override fun cachedApk(versionCode: Long): File? = cachedFile
 
-        override suspend fun checkForUpdate(installedVersionCode: Long): SelfUpdateCheck {
+        override fun rememberDownloadedApk(versionCode: Long, apk: File) = Unit
+
+        override suspend fun check(installedVersionCode: Long): UpdateCheck {
             checks++
             return when (val value = check) {
-                is SelfUpdateCheck -> value
+                is UpdateCheck -> value
                 is Throwable -> throw value
                 else -> error("unsupported fake check: $value")
             }
         }
 
-        override suspend fun downloadInForeground(apk: GitHubReleaseAsset): File {
+        override suspend fun downloadInForeground(asset: ReleaseAsset): File {
             foregroundDownloads++
             downloadGate?.await()
             downloadError?.let { throw it }
             return File("update.apk")
         }
 
-        override fun observeDownloadProgress(): Flow<Float?> = flowOf(1f)
+        override fun observeForegroundProgress(): Flow<Float?> = flowOf(1f)
 
-        override fun cancelDownload() {
+        override fun cancelForegroundDownload() {
             cancels++
         }
 
-        override suspend fun download(apk: GitHubReleaseAsset, onProgress: (dev.veneranative.data.update.ApkDownloadProgress) -> Unit): File {
+        override suspend fun download(asset: ReleaseAsset, onProgress: (UpdateProgress) -> Unit): File {
             return File("update.apk")
         }
 
-        override fun install(apk: File): ApkInstallResult {
+        override fun install(apk: File): InstallResult {
             installs++
             return installResult
         }

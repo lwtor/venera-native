@@ -2,12 +2,12 @@ package dev.veneranative.feature.profile
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import dev.veneranative.data.update.ApkInstallResult
-import dev.veneranative.data.update.GitHubRelease
-import dev.veneranative.data.update.GitHubReleaseAsset
-import dev.veneranative.data.update.GitHubReleaseException
-import dev.veneranative.data.update.SelfUpdateCheck
-import dev.veneranative.data.update.SelfUpdateGateway
+import dev.cuculus.update.InstallResult
+import dev.cuculus.update.ReleaseApiException
+import dev.cuculus.update.ReleaseAsset
+import dev.cuculus.update.ReleaseInfo
+import dev.cuculus.update.UpdateCheck
+import dev.cuculus.update.UpdateGateway
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -35,8 +35,8 @@ enum class AboutUpdateProblem { NETWORK, NO_RELEASE, NO_INSTALLABLE_APK, DOWNLOA
 
 data class AboutUiState(
     val phase: AboutUpdatePhase = AboutUpdatePhase.IDLE,
-    val release: GitHubRelease? = null,
-    val apk: GitHubReleaseAsset? = null,
+    val release: ReleaseInfo? = null,
+    val apk: ReleaseAsset? = null,
     val newVersionCode: Long = 0L,
     val upToDate: Boolean = false,
     /** True when already up to date but the APK is known, so a forced re-download is possible. */
@@ -62,7 +62,7 @@ sealed interface AboutAction {
 }
 
 class AboutViewModel(
-    private val gateway: SelfUpdateGateway,
+    private val gateway: UpdateGateway,
     private val installedVersionCode: Long,
     private val workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
@@ -85,34 +85,34 @@ class AboutViewModel(
         mutableState.value = AboutUiState(phase = AboutUpdatePhase.CHECKING)
         job = viewModelScope.launch {
             val check = try {
-                withContext(workerDispatcher) { gateway.checkForUpdate(installedVersionCode) }
+                withContext(workerDispatcher) { gateway.check(installedVersionCode) }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = problemOf(failure)) }
                 return@launch
             }
             when (check) {
-                is SelfUpdateCheck.Available -> {
+                is UpdateCheck.Available -> {
                     mutableState.update {
                         it.copy(
                             release = check.release,
-                            apk = check.apk,
+                            apk = check.asset,
                             newVersionCode = check.versionCode,
                         )
                     }
                     // One tap: a found update downloads straight into the inline progress bar.
-                    downloadToReady(check.apk, check.versionCode)
+                    downloadToReady(check.asset, check.versionCode)
                 }
-                is SelfUpdateCheck.UpToDate -> mutableState.update {
+                is UpdateCheck.UpToDate -> mutableState.update {
                     it.copy(
                         phase = AboutUpdatePhase.IDLE,
                         upToDate = true,
                         release = check.release,
-                        apk = check.apk,
+                        apk = check.asset,
                         forceDownloadAvailable = true,
                     )
                 }
-                SelfUpdateCheck.NoInstallableApk ->
+                UpdateCheck.NoInstallableAsset ->
                     mutableState.update { it.copy(phase = AboutUpdatePhase.IDLE, problem = AboutUpdateProblem.NO_INSTALLABLE_APK) }
             }
         }
@@ -126,7 +126,7 @@ class AboutViewModel(
     }
 
     /** Runs inside the active job: resolves a cached APK first, then the foreground worker. */
-    private suspend fun CoroutineScope.downloadToReady(apk: GitHubReleaseAsset, versionCode: Long) {
+    private suspend fun CoroutineScope.downloadToReady(apk: ReleaseAsset, versionCode: Long) {
         // The lookup touches the file system (APK header check), so run it off the main thread.
         val cached = withContext(workerDispatcher) { gateway.cachedApk(versionCode) }
         if (cached != null) {
@@ -140,7 +140,7 @@ class AboutViewModel(
         }
         // The worker reports progress as a fraction; mirror it into the UI while it runs.
         val progressJob = launch {
-            gateway.observeDownloadProgress().collect { fraction ->
+            gateway.observeForegroundProgress().collect { fraction ->
                 mutableState.update { current -> current.copy(downloadProgress = fraction) }
             }
         }
@@ -167,8 +167,8 @@ class AboutViewModel(
         job = viewModelScope.launch {
             try {
                 when (gateway.install(file)) {
-                    ApkInstallResult.Launched -> mutableState.update { it.copy(phase = AboutUpdatePhase.INSTALLED) }
-                    is ApkInstallResult.Failure -> mutableState.update {
+                    InstallResult.Launched -> mutableState.update { it.copy(phase = AboutUpdatePhase.INSTALLED) }
+                    is InstallResult.Failure -> mutableState.update {
                         it.copy(phase = AboutUpdatePhase.READY, problem = AboutUpdateProblem.INSTALL)
                     }
                 }
@@ -180,14 +180,14 @@ class AboutViewModel(
     }
 
     private fun cancel() {
-        gateway.cancelDownload()
+        gateway.cancelForegroundDownload()
         job?.cancel()
         job = null
         mutableState.value = AboutUiState()
     }
 
     private fun problemOf(failure: Exception): AboutUpdateProblem =
-        if (failure is GitHubReleaseException && failure.statusCode == 404) {
+        if (failure is ReleaseApiException && failure.statusCode == 404) {
             AboutUpdateProblem.NO_RELEASE
         } else {
             AboutUpdateProblem.NETWORK

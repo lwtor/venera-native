@@ -48,7 +48,7 @@ import dev.veneranative.data.history.HistoryRepository
 import dev.veneranative.data.history.ReadingProgressTracker
 import dev.veneranative.data.local.localReaderKey
 import dev.veneranative.data.source.DefaultSourceRepository
-import dev.veneranative.data.update.SelfUpdateStatus
+import dev.cuculus.update.UpdateStatus
 import dev.veneranative.feature.backup.BackupRoute
 import dev.veneranative.feature.details.DetailsRoute
 import dev.veneranative.feature.explore.ExploreRoute
@@ -82,7 +82,7 @@ internal fun AppRoot(
     val screenPreferences by graph.screenPreferences.collectAsStateWithLifecycle()
     val splitPreference by graph.splitPreference.collectAsStateWithLifecycle()
     val backupFactory by graph.backupFactory.collectAsStateWithLifecycle()
-    val selfUpdateService = graph.selfUpdateService
+    val updater = graph.updater
     val appScope = graph.scope
     val progressTracker = graph.progressTracker
     val catalog = graph.catalog
@@ -141,7 +141,7 @@ internal fun AppRoot(
             splitPreference = splitPreference,
             progressTracker = progressTracker,
             backupFactory = backupFactory,
-            selfUpdateService = selfUpdateService,
+            updater = updater,
         )
     }
 }
@@ -168,11 +168,11 @@ private fun AppNavHost(
     splitPreference: dev.veneranative.core.model.SplitPreferenceRepository?,
     progressTracker: AtomicReference<ReadingProgressTracker?>,
     backupFactory: dev.veneranative.data.backup.GitHubBackupGatewayFactory?,
-    selfUpdateService: dev.veneranative.data.update.SelfUpdateService,
+    updater: dev.cuculus.update.Updater,
 ) {
-    val updateStatus by selfUpdateService.updateStatus.collectAsStateWithLifecycle()
+    val updateStatus by updater.status.collectAsStateWithLifecycle()
     val updateAvailable =
-        updateStatus is SelfUpdateStatus.UpdateAvailable || updateStatus is SelfUpdateStatus.Downloaded
+        updateStatus is UpdateStatus.UpdateAvailable || updateStatus is UpdateStatus.Downloaded
     val backRoute = backDestination(route, readerOrigin)
     val routeStateHolder = rememberSaveableStateHolder()
     val onBack: () -> Unit = {
@@ -281,7 +281,7 @@ private fun AppNavHost(
                             InstalledAppInfo(installed.versionName ?: "未知",
                                 androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(installed))
                         }
-                        AboutRoute(info, selfUpdateService, onBack)
+                        AboutRoute(info, updater, onBack)
                     }
 
                     AppRoute.Library -> {
