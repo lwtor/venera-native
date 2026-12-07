@@ -2,6 +2,13 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-52 双击时后续页加载导致画面跳变（DONE）
+
+- 页面加载会更新列表高度和可见瓦片。双击缩放在提交前重新核对布局版本和实际滚动位置，并在等待预解码后再核对一次。过期计划改按当前画面重算锚点和目标视口。
+- 即使滚动位置未变，布局更新后也会预解码新进入视口的瓦片。新布局受边界限制时，先将动画过渡到可达的落点再提交。
+- JDK 17：`:app:assembleDebug :feature:reader:testDebugUnitTest :feature:reader:compileDebugAndroidTestKotlin :app:assembleRelease`（`--no-configuration-cache`）通过。阅读器 69 项单测通过，新增回归覆盖在预解码等待期间后续页先改变滚动位置、再只改变布局版本的两次更新。Android 测试源码编译通过。
+- Release Lint Vital 和正式签名校验通过。包名 `dev.veneranative`，版本 2.13.13 / 2013013。实际加载时的动画效果尚待真机验收。发布见 [v2.13.13](https://github.com/lwtor/venera-native/releases/tag/v2.13.13)。
+
 ## U-51 自更新迁移到 cuculus-update 库（DONE）
 
 - 迁移：GitHub Release 自更新从本地 `:data:update` 模块切换到 Maven Central 库 `io.github.lwtor:cuculus-update:1.1.1`（该库即从本仓库 `:data:update` 抽取的上游版本），本地不再保留相似实现。
@@ -823,7 +830,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.12（versionCode 2013012），对应 U-51；2.13.11 是上一个正式发布版本。
+- 应用版本：2.13.13（versionCode 2013013），对应 U-52；2.13.12 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

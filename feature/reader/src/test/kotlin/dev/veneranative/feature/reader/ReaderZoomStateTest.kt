@@ -251,7 +251,7 @@ class ReaderZoomStateTest {
             state.animateToggleZoom(
                 tap = tap,
                 viewport = viewport,
-                scrollYPx = 75f,
+                readViewport = { ZoomViewport(75f) },
                 resolveY = { _, _, _ -> ZoomVerticalLanding(scrollY = 0f, screenY = 80f) },
             )
         }
@@ -340,6 +340,52 @@ class ReaderZoomStateTest {
         assertEquals(ZoomVerticalLanding(136f, 94f), strip.resolveLanding(230f, 75f, 100f))
     }
 
+    @Test fun `zoom refreshes the landing and visible prefetch when a following page loads`() = runBlocking {
+        val tap = Offset(50f, 60f)
+        val state = ReaderZoomState()
+        val clock = ManualFrameClock()
+        val prefetched = mutableListOf<ZoomCommitPlan>()
+        val committed = mutableListOf<ZoomCommitPlan>()
+        val originalDecode = CompletableDeferred<Unit>()
+        val refreshedDecode = CompletableDeferred<Unit>()
+        val addedTileDecode = CompletableDeferred<Unit>()
+        var currentViewport = ZoomViewport(0f, layoutRevision = 0)
+
+        val job = launch(clock) {
+            state.animateToggleZoom(
+                tap = tap,
+                viewport = viewport,
+                readViewport = { currentViewport },
+                resolveY = { _, contentY, anchorY -> ZoomVerticalLanding(2 * contentY - anchorY, anchorY) },
+                preScroll = { committed += it },
+                prefetch = {
+                    prefetched += it
+                    listOf(listOf(originalDecode, refreshedDecode, addedTileDecode)[prefetched.lastIndex])
+                },
+            )
+        }
+        listOf(0L, 16L, 500L).forEach { clock.tick(it * 1_000_000L); yield() }
+        assertEquals(listOf(60f), prefetched.map { it.targetScrollYPx })
+
+        // The following page resolves while the tween is waiting on the old window. Its layout
+        // refresh also moves the real list offset, so reusing the first landing would jump.
+        currentViewport = ZoomViewport(12f, layoutRevision = 1)
+        originalDecode.complete(Unit)
+        yield()
+        assertEquals(listOf(60f, 84f), prefetched.map { it.targetScrollYPx })
+        assertTrue(committed.isEmpty())
+
+        currentViewport = currentViewport.copy(layoutRevision = 2)
+        refreshedDecode.complete(Unit)
+        yield()
+        assertEquals(listOf(60f, 84f, 84f), prefetched.map { it.targetScrollYPx })
+        assertTrue(committed.isEmpty())
+        addedTileDecode.complete(Unit)
+        job.join()
+        assertEquals(listOf(84f), committed.map { it.targetScrollYPx })
+        assertEquals(2f, state.scale)
+    }
+
     @Test fun `cancelling the zoom during the prefetch await leaves the transient uncommitted`() {
         runBlocking {
             // A prefetch that never completes pins the animation in the await right before the
@@ -353,7 +399,7 @@ class ReaderZoomStateTest {
                 state.animateToggleZoom(
                     tap = Offset(75f, 50f),
                     viewport = viewport,
-                    scrollYPx = 0f,
+                    readViewport = { ZoomViewport(0f) },
                     resolveY = { _, _, _ -> ZoomVerticalLanding(scrollY = 0f, screenY = 43f) },
                     prefetch = {
                         prefetchStarted.complete(Unit)

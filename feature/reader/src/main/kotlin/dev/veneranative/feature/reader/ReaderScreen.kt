@@ -1475,7 +1475,14 @@ private fun ZoomableCanvas(
         // Multiple pointer events can arrive before the remeasure requested by a pinch rebase.
         if (info === requestedScroll.previousLayout) return requestedScroll.scrollY
         val first = info.visibleItemsInfo.firstOrNull() ?: return 0f
-        return absoluteScrollOffsetPx(first.index, first.offset, currentLayouts.at(zoomState.scale).strip.itemHeights)
+        val layout = currentLayouts.at(zoomState.scale)
+        val index = if (layout.items.getOrNull(first.index)?.key == first.key) {
+            first.index
+        } else {
+            // New page metadata can be composed before LazyColumn reports its next measure.
+            layout.items.indexOfFirst { it.key == first.key }.takeIf { it >= 0 } ?: first.index
+        }
+        return absoluteScrollOffsetPx(index, first.offset, layout.strip.itemHeights)
     }
 
     fun resolveY(scale: Float, contentY: Float, anchorY: Float): ZoomVerticalLanding {
@@ -1584,7 +1591,7 @@ private fun ZoomableCanvas(
                 zoomState.animateToggleZoom(
                     tap = tap,
                     viewport = viewport,
-                    scrollYPx = currentScrollY(),
+                    readViewport = { ZoomViewport(currentScrollY(), currentLayouts) },
                     preScroll = ::scrollToLanding,
                     prefetch = { plan -> prefetch(plan) },
                     resolveY = ::resolveY,

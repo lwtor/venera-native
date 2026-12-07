@@ -198,27 +198,58 @@ class ReaderZoomState {
     internal suspend fun animateToggleZoom(
         tap: Offset,
         viewport: PageViewport,
-        scrollYPx: Float,
+        readViewport: () -> ZoomViewport,
         preScroll: (ZoomCommitPlan) -> Unit = {},
         prefetch: (ZoomCommitPlan) -> List<Deferred<Unit>> = { emptyList() },
         resolveY: ((Float, Float, Float) -> ZoomVerticalLanding)? = null,
     ) {
         val targetScale = if (isZoomed) MIN_SCALE else DOUBLE_TAP_SCALE
-        val landing = planLanding(targetScale, tap, viewport, scrollYPx, resolveY)
-        val plan = landing.plan
-        val jobs = prefetch(plan)
         val centreY = viewport.heightPx / 2f
         val rebasing = targetScale < scale
+        var plannedViewport = readViewport()
+        var landing = planLanding(targetScale, tap, viewport, plannedViewport.scrollY, resolveY)
+        var jobs = prefetch(landing.plan)
+        var refreshed = false
+
+        suspend fun prepareLanding() {
+            while (true) {
+                val current = readViewport()
+                if (current != plannedViewport) {
+                    // Page discovery can change both the scroll limit and the visible tile set.
+                    jobs.forEach { it.cancel() }
+                    plannedViewport = current
+                    landing = planLanding(targetScale, tap, viewport, current.scrollY, resolveY)
+                    jobs = prefetch(landing.plan)
+                    refreshed = true
+                }
+                jobs.awaitAllCancellable()
+                if (readViewport() != plannedViewport) continue
+                if (refreshed && !rebasing) {
+                    // At the new scroll limit, the currently visible point may no longer be able
+                    // to land under the tap. Ease to the reachable edge before exchanging layouts.
+                    val correction = landing.screenY - tap.y
+                    if (abs(correction) > 1f) {
+                        Animatable(gestureOffsetY).animateTo(
+                            targetValue = gestureOffsetY + correction,
+                            animationSpec = tween(LANDING_ADJUSTMENT_MILLIS, easing = FastOutSlowInEasing),
+                        ) { gestureOffsetY = value }
+                        if (readViewport() != plannedViewport) continue
+                    }
+                }
+                return
+            }
+        }
+
         if (rebasing) {
-            jobs.awaitAllCancellable()
+            prepareLanding()
             val seedY = tap.y - centreY - (landing.screenY - centreY) * (gestureScale / targetScale)
-            preScroll(plan)
-            rebaseGesture(plan, seedY)
+            preScroll(landing.plan)
+            rebaseGesture(landing.plan, seedY)
         }
         val startScale = gestureScale
         val startX = gestureOffsetX
         val startY = gestureOffsetY
-        val endX = plan.offsetX
+        val endX = landing.plan.offsetX
         val endY = if (rebasing) 0f else {
             landing.screenY - centreY - (layoutYAt(tap.y, centreY) - centreY) * (targetScale / scale)
         }
@@ -231,10 +262,10 @@ class ReaderZoomState {
             gestureOffsetY = startY + (endY - startY) * value
         }
         if (!rebasing) {
-            jobs.awaitAllCancellable()
-            preScroll(plan)
+            prepareLanding()
+            preScroll(landing.plan)
         }
-        applyCommit(plan)
+        applyCommit(landing.plan)
     }
 
     internal fun planLanding(
@@ -337,12 +368,16 @@ class ReaderZoomState {
         /** Duration of the double-tap zoom tween (U-43: the toggle must not snap). */
         const val DOUBLE_TAP_ANIMATION_MILLIS = 250
 
+        private const val LANDING_ADJUSTMENT_MILLIS = 100
         private const val TILE_TRANSLATION_EPSILON = 0.01f
     }
 }
 
 /** Result of committing a zoom: the new layout scale and the scroll offset that preserves the anchor. */
 data class ZoomCommit(val scale: Float, val targetScrollYPx: Float)
+
+/** Scroll and tile-layout identity used to validate a landing across suspension. */
+internal data class ZoomViewport(val scrollY: Float, val layoutRevision: Any? = null)
 
 internal data class ZoomVerticalLanding(val scrollY: Float, val screenY: Float)
 
