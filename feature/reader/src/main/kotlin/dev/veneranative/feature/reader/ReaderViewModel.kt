@@ -184,6 +184,7 @@ class ReaderViewModel(
                         excludedPages = excluded,
                         splitOverlapFraction = overlapFraction,
                         splitRightToLeft = rightToLeft,
+                        splitPageCount = countSplitSourcePages(displayPages),
                         status = ReaderStatus.Ready,
                         failureDetail = null,
                     )
@@ -240,6 +241,9 @@ class ReaderViewModel(
                     excludedPages = loaded.excludedPages,
                     splitOverlapFraction = loaded.splitOverlapFraction,
                     splitRightToLeft = loaded.splitRightToLeft,
+                    splitPageCount = countSplitSourcePages(
+                        pages.subList(loaded.startPageIndex, loaded.endPageIndex + 1),
+                    ),
                 )
             }
             loaded.progress?.record(loaded.content, pages[target].sourceIndex)
@@ -326,6 +330,7 @@ class ReaderViewModel(
                         excludedPages = if (navigateAfterLoad) excluded else current.excludedPages,
                         splitOverlapFraction = if (navigateAfterLoad) overlapFraction else current.splitOverlapFraction,
                         splitRightToLeft = if (navigateAfterLoad) rightToLeft else current.splitRightToLeft,
+                        splitPageCount = if (navigateAfterLoad) countSplitSourcePages(displayPages) else current.splitPageCount,
                     )
                 }
                 if (navigateAfterLoad) segmentProgress?.record(content, 0)
@@ -400,6 +405,7 @@ class ReaderViewModel(
                             overlapFraction
                         },
                         splitRightToLeft = if (preserveVisiblePage) current.splitRightToLeft else rightToLeft,
+                        splitPageCount = if (preserveVisiblePage) current.splitPageCount else countSplitSourcePages(displayPages),
                     )
                 }
                 segmentProgress?.record(content, content.pages.lastIndex)
@@ -614,6 +620,11 @@ class ReaderViewModel(
                 excludedPages = chapters[target].excludedPages,
                 splitOverlapFraction = chapters[target].splitOverlapFraction,
                 splitRightToLeft = chapters[target].splitRightToLeft,
+                // Rebuilding is the end of every split change, so the busy flag must clear here as
+                // well: a stale `true` would leave the panel on "identifying" forever.
+                splitResolving = false,
+                splitResolveFailed = false,
+                splitPageCount = countSplitSourcePages(displays[target]),
                 endOfChaptersReached = false,
             )
         }
@@ -629,6 +640,10 @@ class ReaderViewModel(
         chapters[segmentIndex] = segment.copy(splitEnabled = enabled)
         _state.update { it.copy(splitEnabled = enabled) }
         if (!enabled) {
+            // Switching off while a resolve is still running must stop it, or its result would
+            // re-split the pages the user just asked to keep whole.
+            splitResolveJob?.cancel()
+            splitResolveJob = null
             rebuildSplitPages(segmentIndex, anchor)
             viewModelScope.launch { splitPreference?.setSplitEnabled(segment.chapter, false) }
             return
@@ -637,10 +652,14 @@ class ReaderViewModel(
         // the reader keeps showing the un-split pages, then swap the display list in place. Never enter
         // the full-screen loading state for this.
         splitResolveJob?.cancel()
+        _state.update { it.copy(splitResolving = true, splitResolveFailed = false) }
         splitResolveJob = viewModelScope.launch {
             try {
                 val index = chapters.indexOfFirst { it.chapter == segment.chapter }
-                if (index < 0) return@launch
+                if (index < 0) {
+                    _state.update { it.copy(splitResolving = false) }
+                    return@launch
+                }
                 val current = chapters[index]
                 val sized = if (current.sizesResolved) {
                     current.sourcePages
@@ -651,9 +670,14 @@ class ReaderViewModel(
                 splitPreference?.setSplitEnabled(segment.chapter, true)
                 rebuildSplitPages(index, currentAnchorSourceIndex())
             } catch (cancellation: CancellationException) {
+                // A cancelled resolve is either the switch being turned off (which rebuilds and
+                // clears the flag itself) or the owner going away; neither may leave a busy flag.
+                _state.update { it.copy(splitResolving = false) }
                 throw cancellation
             } catch (_: Exception) {
-                // Leave the pages un-split; the toolbar toggle still reflects the saved preference.
+                // Leave the pages un-split, but say so: a silent failure is what made the toggle
+                // look like it did nothing.
+                _state.update { it.copy(splitResolving = false, splitResolveFailed = true) }
             }
         }
     }

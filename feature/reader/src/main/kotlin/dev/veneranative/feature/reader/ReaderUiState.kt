@@ -74,6 +74,16 @@ data class ReaderUiState(
     val splitOverlapFraction: Float = PageSplit.DEFAULT_OVERLAP_FRACTION,
     /** Whether split pages show the right half before the left half for the current comic. */
     val splitRightToLeft: Boolean = false,
+    /**
+     * True while the current chapter's page dimensions are being read to decide which pages are
+     * double pages. Splitting cannot change anything until this finishes, so the toolbar shows it
+     * instead of leaving a toggle that looks like it did nothing.
+     */
+    val splitResolving: Boolean = false,
+    /** Source pages of the current chapter that are currently split into two halves. */
+    val splitPageCount: Int = 0,
+    /** True when reading the page dimensions for splitting failed; the reader keeps un-split pages. */
+    val splitResolveFailed: Boolean = false,
     val pageJump: ReaderPageJump? = null,
 ) {
     val pageCount: Int get() = pages.size

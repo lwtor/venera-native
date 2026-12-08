@@ -35,18 +35,15 @@ class ReaderControlsTapTargetTest {
     }
 
     @Test
-    fun `split hotspot stays compact inside the control hotspot`() {
-        assertTrue(ReaderControlsTapTarget.containsCompact(500f, 500f, 1000f, 1000f))
-        assertTrue(ReaderControlsTapTarget.containsCompact(250f, 500f, 1000f, 1000f))
-        assertFalse(ReaderControlsTapTarget.containsCompact(60f, 500f, 1000f, 1000f))
-        // A point can toggle controls while being outside the split menu's tighter region.
-        assertTrue(ReaderControlsTapTarget.contains(60f, 500f, 1000f, 1000f))
+    fun `the very middle of the page is a plain toolbar long press`() {
+        // There is exactly one hidden-state hotspot, so the centre must behave like the rest of it.
+        assertTrue(ReaderControlsTapTarget.contains(500f, 500f, 1000f, 1000f))
+        assertTrue(ReaderControlsTapTarget.contains(200f, 400f, 400f, 800f))
     }
 
     @Test
     fun `empty viewport never contains a tap`() {
         assertFalse(ReaderControlsTapTarget.contains(0f, 0f, 0f, 100f))
         assertFalse(ReaderControlsTapTarget.contains(0f, 0f, 100f, 0f))
-        assertFalse(ReaderControlsTapTarget.containsCompact(0f, 0f, 0f, 100f))
     }
 }

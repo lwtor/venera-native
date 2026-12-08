@@ -715,6 +715,235 @@ class ReaderViewModelTest {
         override suspend fun setRightToLeft(comicRef: dev.veneranative.core.model.ComicRef, rightToLeft: Boolean) = Unit
     }
 
+    /** Split preference that starts off, so a test can switch splitting on through the action. */
+    private fun initiallyOffSplit() = object : SplitPreferenceRepository {
+        var enabled = false
+        override suspend fun isSplitEnabled(chapterRef: ChapterRef) = enabled
+        override suspend fun setSplitEnabled(chapterRef: ChapterRef, enabled: Boolean) { this.enabled = enabled }
+        override suspend fun isPageExcluded(chapterRef: ChapterRef, sourcePageIndex: Int) = false
+        override suspend fun setPageExcluded(chapterRef: ChapterRef, sourcePageIndex: Int, excluded: Boolean) = Unit
+    }
+
+    /**
+     * Chapter with two wide pages around a portrait one; sizes only become known on resolve.
+     *
+     * [resolveGate], when given, is awaited before any size is returned, so a test can look at the
+     * state while the read is still in progress.
+     */
+    private fun sizedPagesProvider(
+        failResolve: Boolean = false,
+        resolveGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+    ) = object : PageProvider {
+        override suspend fun loadChapter(chapterRef: ChapterRef) = ChapterContent(
+            "Split",
+            listOf(
+                ComicPage(0, "wide", 1000, 1000, sizeState = dev.veneranative.core.model.PageSizeState.Pending),
+                ComicPage(1, "portrait", 1000, 1000, sizeState = dev.veneranative.core.model.PageSizeState.Pending),
+                ComicPage(2, "wide-2", 1000, 1000, sizeState = dev.veneranative.core.model.PageSizeState.Pending),
+            ),
+        )
+
+        override suspend fun resolve(page: ComicPage): ComicPage {
+            resolveGate?.await()
+            return when {
+                failResolve -> throw java.io.IOException("offline")
+                page.index == 1 -> page.copy(widthPx = 1000, heightPx = 1400, sizeState = dev.veneranative.core.model.PageSizeState.Ready)
+                else -> page.copy(widthPx = 2000, heightPx = 1400, sizeState = dev.veneranative.core.model.PageSizeState.Ready)
+            }
+        }
+    }
+
+    @Test
+    fun `switching split on reports progress then counts the split pages`() = runTest(dispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val viewModel = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), sizedPagesProvider(resolveGate = gate), splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+        assertFalse(viewModel.state.value.splitEnabled)
+        assertEquals(3, viewModel.state.value.pages.size)
+        assertEquals(0, viewModel.state.value.splitPageCount)
+
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        runCurrent()
+        // The switch flips at once and the panel says dimensions are being read, instead of a
+        // toggle that changes nothing on screen until the resolve finishes.
+        assertTrue(viewModel.state.value.splitEnabled)
+        assertTrue(viewModel.state.value.splitResolving)
+        assertEquals(3, viewModel.state.value.pages.size)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(viewModel.state.value.splitResolving)
+        assertFalse(viewModel.state.value.splitResolveFailed)
+        // Source pages 0 and 2 are double pages and each becomes two display pages.
+        assertEquals(5, viewModel.state.value.pages.size)
+        assertEquals(2, viewModel.state.value.splitPageCount)
+    }
+
+    @Test
+    fun `splitting a chapter without double pages says so and keeps the pages`() = runTest(dispatcher) {
+        val provider = object : PageProvider {
+            override suspend fun loadChapter(chapterRef: ChapterRef) = ChapterContent(
+                "Portrait", List(3) { ComicPage(it, "p$it", 1000, 1400) },
+            )
+        }
+        val viewModel = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), provider, splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+        val before = viewModel.state.value.pages
+
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        advanceUntilIdle()
+
+        // This is the case that used to look like the toggle did nothing: the display list is
+        // identical, so the count of zero is the only honest thing the panel can show.
+        assertTrue(viewModel.state.value.splitEnabled)
+        assertFalse(viewModel.state.value.splitResolving)
+        assertEquals(0, viewModel.state.value.splitPageCount)
+        assertEquals(before, viewModel.state.value.pages)
+    }
+
+    @Test
+    fun `a failed size read ends resolving and keeps the pages un-split`() = runTest(dispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val viewModel = ReaderViewModel(
+            ChapterRef.Remote(chapterKey),
+            sizedPagesProvider(failResolve = true, resolveGate = gate),
+            splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        runCurrent()
+        assertTrue(viewModel.state.value.splitResolving)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        // Every page keeps its placeholder size, so nothing qualifies as a double page. The busy
+        // flag must still clear or the panel would show "identifying" forever.
+        assertFalse(viewModel.state.value.splitResolving)
+        assertEquals(3, viewModel.state.value.pages.size)
+        assertEquals(0, viewModel.state.value.splitPageCount)
+        assertEquals(3, viewModel.state.value.pages.map { it.sourceIndex }.distinct().size)
+    }
+
+    @Test
+    fun `splitting lands on the first half in reading order`() = runTest(dispatcher) {
+        // Left half first: after the rebuild the reader stands on the left half of source page 0.
+        val leftFirst = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), sizedPagesProvider(), splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+        leftFirst.onAction(ReaderAction.ToggleSplit)
+        advanceUntilIdle()
+        val leftState = leftFirst.state.value
+        assertEquals(0, leftState.currentPageIndex)
+        assertEquals(0, leftState.pages[leftState.currentPageIndex].sourceIndex)
+        assertEquals(0, leftState.pages[leftState.currentPageIndex].crop?.leftPx)
+        assertEquals(listOf(0, 0, 1, 2, 2), leftState.pages.map { it.sourceIndex })
+        assertEquals(2, leftState.splitPageCount)
+
+        // Right half first: the anchor resolves to reading order, not to geometry, so the reader
+        // stands on the right half even though it starts further along the source image.
+        val rightFirst = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), sizedPagesProvider(), splitPreference = perComicSplit(rightToLeft = true),
+        )
+        advanceUntilIdle()
+        val rightState = rightFirst.state.value
+        assertEquals(0, rightState.currentPageIndex)
+        assertEquals(0, rightState.pages[rightState.currentPageIndex].sourceIndex)
+        assertEquals(900, rightState.pages[rightState.currentPageIndex].crop?.leftPx)
+    }
+
+    @Test
+    fun `turning split off merges the halves back into one page`() = runTest(dispatcher) {
+        val viewModel = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), sizedPagesProvider(), splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        advanceUntilIdle()
+        assertEquals(5, viewModel.state.value.pages.size)
+        // Stand on the second half of source page 0.
+        viewModel.onAction(ReaderAction.PageShown(1))
+        runCurrent()
+        assertEquals(0, viewModel.state.value.pages[1].sourceIndex)
+        val generationBefore = viewModel.state.value.pageJump?.generation
+
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        runCurrent()
+
+        val state = viewModel.state.value
+        assertEquals(3, state.pages.size)
+        assertFalse(state.splitEnabled)
+        assertEquals(0, state.splitPageCount)
+        // Both halves collapse into the single merged page, which the reader now stands on.
+        assertEquals(0, state.currentPageIndex)
+        assertEquals(0, state.pages[state.currentPageIndex].sourceIndex)
+        assertEquals(emptyList<dev.veneranative.core.model.PageCrop>(), state.pages.map { it.crop }.filterNotNull())
+        // A fresh jump re-anchors the viewport on the merged page.
+        assertTrue((state.pageJump?.generation ?: 0L) > (generationBefore ?: 0L))
+    }
+
+    @Test
+    fun `excluding and restoring one page moves the split count by one`() = runTest(dispatcher) {
+        val viewModel = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), sizedPagesProvider(), splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        advanceUntilIdle()
+        assertEquals(2, viewModel.state.value.splitPageCount)
+
+        viewModel.onAction(ReaderAction.SetPageSplit(0, split = false))
+        runCurrent()
+        // Only source page 2 is still split, so the list is whole + portrait + two halves.
+        assertEquals(1, viewModel.state.value.splitPageCount)
+        assertEquals(setOf(0), viewModel.state.value.excludedPages)
+        assertEquals(4, viewModel.state.value.pages.size)
+
+        viewModel.onAction(ReaderAction.SetPageSplit(0, split = true))
+        runCurrent()
+        assertEquals(2, viewModel.state.value.splitPageCount)
+        assertEquals(emptySet<Int>(), viewModel.state.value.excludedPages)
+        assertEquals(5, viewModel.state.value.pages.size)
+    }
+
+    @Test
+    fun `turning split off while sizes are still being read cancels the split`() = runTest(dispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val provider = object : PageProvider {
+            override suspend fun loadChapter(chapterRef: ChapterRef) = ChapterContent(
+                "Split", listOf(ComicPage(0, "wide", 1000, 1000, sizeState = dev.veneranative.core.model.PageSizeState.Pending)),
+            )
+            override suspend fun resolve(page: ComicPage): ComicPage {
+                gate.await()
+                return page.copy(widthPx = 2000, heightPx = 1400, sizeState = dev.veneranative.core.model.PageSizeState.Ready)
+            }
+        }
+        val viewModel = ReaderViewModel(
+            ChapterRef.Remote(chapterKey), provider, splitPreference = initiallyOffSplit(),
+        )
+        advanceUntilIdle()
+
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        runCurrent()
+        assertTrue(viewModel.state.value.splitResolving)
+
+        viewModel.onAction(ReaderAction.ToggleSplit)
+        runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        // Without the cancel, the late resolve result would split pages the user asked to keep whole.
+        assertFalse(viewModel.state.value.splitEnabled)
+        assertFalse(viewModel.state.value.splitResolving)
+        assertEquals(1, viewModel.state.value.pages.size)
+        assertEquals(0, viewModel.state.value.splitPageCount)
+    }
+
     @Test
     fun `right to left comic shows the right half first`() = runTest(dispatcher) {
         val provider = object : PageProvider {

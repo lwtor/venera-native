@@ -2,6 +2,39 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-53 阅读器工具栏重设计与跨页拆分反馈修复（DONE）
+
+- 用户反馈：长按工具栏不好用；跨页拆分点了没反应，要拖"冗余的比例"、反复上下滑才能看到拆分结果。用户确认按完整重设计执行。
+- 根因（逐行核实）：
+  1. **点了没反应**：`toggleSplit()` 开启时只把 `splitEnabled` 置真并在后台读取页面尺寸，期间界面无任何反馈；若本章没有跨页（没有宽大于高的页），重建后显示列表完全不变，看起来就是没反应。
+  2. **看不到结果**：`ContinuousPages` 的跳转条件是"目标页不在可见项才滚动"，而拆分后锚点页通常仍可见，于是视口停在原处，只能手动上下滑。
+  3. **遮挡**：工具栏把翻页方向、解码方式、拆分开关、中缝重叠滑块、拆分顺序全部平铺，开启拆分后盖住大半屏幕。
+  4. **"冗余的比例"**是中缝重叠滑块（给装订缝吃画面的漫画做微调的低频项），却被放在一级界面。
+  5. **长按菜单与全局开关耦合**：关闭自动拆分时长按只弹工具栏，单页拆分菜单进不去。
+- 改动（全部在 `:feature:reader`）：
+  - 新文件 `ReaderToolOverlay.kt`：两级工具栏。一级栏三行（章节步进+进度条 / 页码+解码方式 / 方向分段选择+"跨页拆分"入口），默认收起二级面板。二级面板含"自动拆分跨页"开关、**状态行**、默认折叠的"微调"（中缝重叠滑块+拆分顺序）、长按提示。方向选择改为 `SingleChoiceSegmentedButtonRow`；解码方式收为页码旁的可点标签。
+  - 新文件 `ReaderSplitPageSheet.kt`：长按单页的底部弹层，替换原纯文字 `AlertDialog`。含缩略图预览（跨页按阅读顺序并排显示两半，非跨页显示整页；每个预览槽位解码宽度上限 480px）、状态说明、主/次按钮。
+  - 新文件 `ReaderSplitSummary.kt`：纯函数 `countSplitSourcePages` / `splitOutcome` / `splitPageVerdict` / `splitPreviewSlots` / `splitPreviewTargetWidthPx`。
+  - `ReaderUiState` 新增 `splitResolving` / `splitPageCount` / `splitResolveFailed`；`toggleSplit` 开启时置 resolving，完成/失败/取消时复位；关闭时取消仍在运行的解析（否则迟到的结果会拆开用户要求保持整页的页面）；四处章节加载/切换处同步重算 `splitPageCount`。
+  - 跳转修复：`ContinuousPages` 的 `pageJump` 在 generation 变化时总是执行 `listState.requestScrollToItem(targetItem)`，去掉"不可见才跳"条件；用 `requestScrollToItem` 而非同步 `scrollToItem`，因为跳转与重建后的列表同帧到达。
+  - 长按入口解耦：**工具栏隐藏时，长按只做一件事——呼出工具栏**（删除原 `containsCompact` 第二热区，`ReaderControlsTapTarget` 只剩一个热区）；**工具栏显示时，长按画面上未被遮挡的某一页**打开该页的单页弹层。单页弹层不再依赖 `splitEnabled`；全局关闭且该页是跨页时，弹层只提供"开启自动拆分"而非无效按钮。
+- 测试（断言全部真实运行）：
+  - `ReaderViewModelTest` 新增 7 项：开关解析进度与计数、无跨页章节保持列表不变且计数为 0、尺寸读取全部失败后 resolving 复位且页面保持未拆、锚点落在阅读顺序第一半（左先/右先）、关闭拆分合并回一页并重新签发跳转、单页排除/恢复计数变化、解析中途关闭拆分会取消解析。
+  - 新增 `ReaderSplitSummaryTest` 7 项（计数、outcome 各阶段、verdict、预览槽位与阅读顺序、宽度上限）。
+  - `ReaderControlsTapTargetTest` 随单一热区重写为 6 项。
+  - Android 测试源码新增 2 项（二级面板默认收起/点击展开/微调折叠、"本章没有跨页"状态行），并把两个早已失配的方向用例补上"长按呼出工具栏"的前置步骤和新文案——这两个用例写于工具栏常驻时期（`5ad2a52`），自 `359a18d` 改为长按呼出后在真机上一直找不到节点。Android 测试仅编译，未在设备上运行。
+- 验证（JDK 17，`--no-daemon --max-workers=2`）：
+  - `:feature:reader:test` BUILD SUCCESSFUL。XML 实测 6 套件 83 项，0 失败 0 错误（ViewModel 41、ZoomState 21、TapTarget 6、SplitSummary 7、OffsetWindow 5、Timer 3）。
+  - `:app:assembleDebug :feature:reader:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL。
+  - `:app:assembleRelease`（`--no-configuration-cache`）BUILD SUCCESSFUL，`verifyReleaseSigningIdentity` 与 `verifyReleaseApk` 通过。
+  - 改动文件 `git ls-files --eol` 全部 `w/lf`。
+- 已知限制与风险：
+  - **拆分后当前页对齐到内容区顶部**，页内滚动位置不保留。这是可预期、不迷失的取舍；保留页内比例需要 ViewModel 感知滚动偏移，本次未做。
+  - `splitResolveFailed` 实际很难触发：`resolveSourceSizes` 在内部吞掉单页异常并保留占位尺寸，所以"每页都失败"最终表现为"本章没有跨页"而非"识别失败"。该标志只为外层非取消异常兜底，界面文案存在但常态不可达。
+  - 单页弹层的长按现在需要两步（先呼出工具栏，再长按页面）。原先可一步直达画面中央的跨页，但那会让"长按正中间"弹出与工具栏不同的面板；权衡后以"长按 = 工具栏"的核心预期优先。
+  - 未在真机走查。待验收：长按呼出工具栏的紧凑度；点"跨页拆分"展开二级面板；开关拆分后状态行与视口对齐；工具栏开着时长按页面打开单页弹层及预览解码。
+- 决策：本次为 UI 重构，不涉及模块边界，未新增 ADR。版本含功能新增，按 AGENTS.md §8.0 递增 MINOR 至 **2.14.0**（versionCode 2_014_000）。
+
 ## U-52 双击时后续页加载导致画面跳变（DONE）
 
 - 页面加载会更新列表高度和可见瓦片。双击缩放在提交前重新核对布局版本和实际滚动位置，并在等待预解码后再核对一次。过期计划改按当前画面重算锚点和目标视口。
@@ -830,7 +863,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.13.13（versionCode 2013013），对应 U-52；2.13.12 是上一个正式发布版本。
+- 应用版本：2.14.0（versionCode 2014000），对应 U-53；2.13.13 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

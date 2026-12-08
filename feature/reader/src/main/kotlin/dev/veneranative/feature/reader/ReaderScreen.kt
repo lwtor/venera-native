@@ -13,7 +13,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,8 +31,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListScope
@@ -42,16 +39,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -97,7 +90,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -127,7 +119,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import android.app.Activity
 import android.content.Context
-import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -414,13 +405,14 @@ fun ReaderScreen(
                         val current = latestState.value
                         if (current.status == ReaderStatus.Ready) {
                             val inControlTarget = ReaderControlsTapTarget.contains(tap.x, tap.y, width, height)
-                            val inSplitTarget = ReaderControlsTapTarget.containsCompact(tap.x, tap.y, width, height)
                             when {
+                                // A short tap on the page while the toolbar is up puts it away.
                                 controlsTimer.visible.value && wasTap -> controlsTimer.hide()
-                                // Split wins over the panel inside its tighter hotspot: both gestures
-                                // are a long press, and widening the panel to 90% must not swallow it.
-                                !controlsTimer.visible.value && heldForOneSecond && current.splitEnabled &&
-                                    current.pages.isNotEmpty() && inSplitTarget -> {
+                                // A long press on the page while the toolbar is up inspects the page
+                                // under the finger. It only exists while the toolbar is visible, so a
+                                // long press on the hidden state always means "show the toolbar" and
+                                // the middle of the screen is never a surprise second action.
+                                controlsTimer.visible.value && heldForOneSecond && current.pages.isNotEmpty() -> {
                                     val fallback = current.pages
                                         .getOrNull(current.currentPageIndex.coerceIn(0, current.pages.lastIndex))
                                         ?.sourceIndex ?: 0
@@ -532,6 +524,7 @@ fun ReaderScreen(
                 onSplitChange = { toolbarAction(ReaderAction.ToggleSplit) },
                 onSplitOverlapChange = { toolbarAction(ReaderAction.SetSplitOverlap(it)) },
                 onSplitOrderChange = { toolbarAction(ReaderAction.SetSplitOrder(it)) },
+                onInteraction = { controlsTimer.onInteraction() },
             )
         }
         AnimatedVisibility(
@@ -574,20 +567,32 @@ fun ReaderScreen(
             }
         }
         splitMenuSourceIndex?.let { sourceIndex ->
-            val excluded = sourceIndex in state.excludedPages
-            AlertDialog(
-                onDismissRequest = { splitMenuSourceIndex = null },
-                title = { Text("第 ${sourceIndex + 1} 页") },
-                text = { Text(if (excluded) "此页已设为不拆分。" else "此页为跨页，当前会自动拆分。") },
-                confirmButton = {
-                    TextButton(onClick = {
-                        onAction(ReaderAction.SetPageSplit(sourceIndex, split = excluded))
-                        splitMenuSourceIndex = null
-                    }) { Text(if (excluded) "恢复拆分" else "本页不拆分") }
+            // Both halves of a split page carry the same source index and a crop describing the
+            // whole source image, so either one restores the un-split page for the preview.
+            val sourcePage = state.pages
+                .firstOrNull { it.sourceIndex == sourceIndex && it.index in state.currentChapterStartIndex..state.currentChapterEndIndex }
+                ?.let { shown ->
+                    val crop = shown.crop
+                    if (crop == null) shown else shown.copy(widthPx = crop.sourceWidthPx, crop = null)
+                }
+            ReaderSplitPageSheet(
+                sourcePageIndex = sourceIndex,
+                sourcePage = sourcePage,
+                splitEnabled = state.splitEnabled,
+                excluded = sourceIndex in state.excludedPages,
+                overlapFraction = state.splitOverlapFraction,
+                rightToLeft = state.splitRightToLeft,
+                decoder = decoder,
+                bottomClearance = scrimClearance,
+                onSetSplit = { split ->
+                    toolbarAction(ReaderAction.SetPageSplit(sourceIndex, split))
+                    splitMenuSourceIndex = null
                 },
-                dismissButton = {
-                    TextButton(onClick = { splitMenuSourceIndex = null }) { Text("取消") }
+                onEnableAutoSplit = {
+                    toolbarAction(ReaderAction.ToggleSplit)
+                    splitMenuSourceIndex = null
                 },
+                onDismiss = { splitMenuSourceIndex = null },
             )
         }
     }
@@ -685,101 +690,6 @@ private fun ScrimSeparator() {
 private const val READER_STATUS_SCRIM_TAG = "reader-status-scrim"
 
 @Composable
-private fun ReaderToolOverlay(
-    state: ReaderUiState,
-    bottomClearance: androidx.compose.ui.unit.Dp,
-    sliderPage: Float,
-    onSliderPageChange: (Float) -> Unit,
-    onSeek: (Int) -> Unit,
-    onPreviousChapter: () -> Unit,
-    onNextChapter: () -> Unit,
-    onRetryNextChapter: () -> Unit,
-    onRetryPreviousChapter: () -> Unit,
-    strategy: DecodeStrategy?,
-    onDirectionChange: (ReadingDirection) -> Unit,
-    onStrategyChange: (DecodeStrategy) -> Unit,
-    onSplitChange: () -> Unit,
-    onSplitOverlapChange: (Float) -> Unit,
-    onSplitOrderChange: (Boolean) -> Unit,
-) {
-    // The status pill owns the very bottom edge; lifting the panel by its height leaves both on
-    // screen at once, with the panel above the pill instead of covering it.
-    Box(
-        modifier = Modifier.fillMaxSize().padding(bottom = bottomClearance),
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)
-                .testTag("reader-tool-overlay"),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
-            shape = MaterialTheme.shapes.extraLarge,
-            tonalElevation = 4.dp,
-            shadowElevation = 8.dp,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-            ) {
-                if (state.isLoadingNextChapter || state.isLoadingPreviousChapter) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text("正在加载章节…", modifier = Modifier.padding(start = 8.dp))
-                    }
-                } else if (state.nextChapterLoadFailed || state.previousChapterLoadFailed) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("章节加载失败", modifier = Modifier.weight(1f))
-                        if (state.nextChapterLoadFailed) TextButton(onClick = onRetryNextChapter) { Text("重试") }
-                        else TextButton(onClick = onRetryPreviousChapter) { Text("重试") }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(
-                        onClick = onPreviousChapter,
-                        enabled = state.previousChapter != null && !state.isLoadingPreviousChapter,
-                        modifier = Modifier.semantics { contentDescription = "上一话" },
-                    ) { ChapterStepIcon(previous = true) }
-                    ReaderPageSeekBar(
-                        currentPage = sliderPage.roundToInt().coerceIn(1, state.currentChapterPageCount.coerceAtLeast(1)),
-                        pageCount = state.currentChapterPageCount,
-                        onPagePreview = { onSliderPageChange(it.toFloat()) },
-                        onPageSelected = onSeek,
-                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
-                    )
-                    IconButton(
-                        onClick = onNextChapter,
-                        enabled = state.nextChapter != null && !state.isLoadingNextChapter,
-                        modifier = Modifier.semantics { contentDescription = "下一话" },
-                    ) { ChapterStepIcon(previous = false) }
-                }
-                Text(
-                    "${sliderPage.roundToInt().coerceAtLeast(1)} / ${state.currentChapterPageCount} 页",
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                )
-                Spacer(modifier = Modifier.size(8.dp))
-                ReaderControls(
-                    direction = state.direction,
-                    strategy = strategy,
-                    splitEnabled = state.splitEnabled,
-                    splitOverlap = state.splitOverlapFraction,
-                    splitRightToLeft = state.splitRightToLeft,
-                    onDirectionChange = onDirectionChange,
-                    onStrategyChange = onStrategyChange,
-                    onSplitChange = onSplitChange,
-                    onSplitOverlapChange = onSplitOverlapChange,
-                    onSplitOrderChange = onSplitOrderChange,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun ReaderTopBar(
     state: ReaderUiState,
     onBack: () -> Unit,
@@ -824,7 +734,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 }
 
 @Composable
-private fun ReaderPageSeekBar(
+internal fun ReaderPageSeekBar(
     currentPage: Int,
     pageCount: Int,
     onPagePreview: (Int) -> Unit,
@@ -1040,8 +950,16 @@ private fun ContinuousPages(
         val jump = state.pageJump ?: return@LaunchedEffect
         if (jump == appliedJump) return@LaunchedEffect
         val targetItem = items.indexOfFirst { it.page.index == jump.index }
-        if (targetItem >= 0 && listState.layoutInfo.visibleItemsInfo.none { items.getOrNull(it.index)?.page?.index == jump.index }) {
-            listState.scrollToItem(targetItem)
+        // Every jump is an explicit request to put that page at the top of the content area, even
+        // when it already sits somewhere on screen. Skipping the scroll for a visible page is what
+        // left the viewport where it was after a split rebuild: the anchored page stayed visible,
+        // so the list never moved and the freshly split halves stayed off screen.
+        //
+        // requestScrollToItem rather than scrollToItem: the jump and the rebuilt item list arrive in
+        // the same composition, so a synchronous scroll would measure against the previous list.
+        // The request is applied by the next layout pass, once the new items exist.
+        if (targetItem >= 0) {
+            listState.requestScrollToItem(targetItem)
         }
         appliedJump = jump
     }
@@ -1752,155 +1670,8 @@ internal fun FittedPageImage(
     )
 }
 
-/** Half order choices offered by the reader toolbar, as (right half first, label). */
-private val SPLIT_ORDER_OPTIONS = listOf(
-    false to "先左后右",
-    true to "先右后左",
-)
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderControls(
-    direction: ReadingDirection,
-    strategy: DecodeStrategy?,
-    splitEnabled: Boolean,
-    splitOverlap: Float,
-    splitRightToLeft: Boolean,
-    onDirectionChange: (ReadingDirection) -> Unit,
-    onStrategyChange: (DecodeStrategy) -> Unit,
-    onSplitChange: () -> Unit,
-    onSplitOverlapChange: (Float) -> Unit,
-    onSplitOrderChange: (Boolean) -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("翻页方式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            ReadingDirection.entries.forEach { candidate ->
-                FilterChip(
-                    selected = candidate == direction,
-                    onClick = { onDirectionChange(candidate) },
-                    label = {
-                        Text(candidate.label(), maxLines = 1, style = MaterialTheme.typography.labelMedium)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-        if (strategy != null) {
-            Text("图片解码", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                DecodeStrategy.entries.forEach { candidate ->
-                    FilterChip(
-                        selected = candidate == strategy,
-                        onClick = { onStrategyChange(candidate) },
-                        label = {
-                            Text(candidate.label(), maxLines = 1, style = MaterialTheme.typography.labelMedium)
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-        Text("跨页拆分", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        FilterChip(
-            selected = splitEnabled,
-            onClick = onSplitChange,
-            label = {
-                Text(
-                    if (splitEnabled) "自动拆分已开启" else "自动拆分已关闭",
-                    maxLines = 1,
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            },
-        )
-        // The tuning chips only matter while splitting is on; hiding them keeps the toolbar short.
-        if (splitEnabled) {
-            // The slider is a local draft while dragging and only commits on release: pushing every
-            // pixel of movement into the ViewModel would rebuild the page list and restart bitmap
-            // decodes dozens of times per drag.
-            val overlapDraft = remember { mutableFloatStateOf(splitOverlap) }
-            val overlapInteraction = remember { MutableInteractionSource() }
-            LaunchedEffect(splitOverlap) {
-                if (abs(overlapDraft.floatValue - splitOverlap) > 0.0005f) overlapDraft.floatValue = splitOverlap
-            }
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "中缝重叠",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    "${(overlapDraft.floatValue * 100).roundToInt()}%",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Slider(
-                value = overlapDraft.floatValue,
-                onValueChange = { overlapDraft.floatValue = it },
-                onValueChangeFinished = { onSplitOverlapChange(overlapDraft.floatValue) },
-                valueRange = 0f..0.2f,
-                // 1% per notch: 20 intervals across 0..20% leaves 19 intermediate steps.
-                steps = 19,
-                interactionSource = overlapInteraction,
-                // The Material3 default thumb in this BOM is a 4x44dp vertical bar; a small dot reads
-                // as a slider and leaves the track legible. The horizontal padding keeps the dot from
-                // being clipped at either end of the track.
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                thumb = {
-                    SliderDefaults.Thumb(
-                        interactionSource = overlapInteraction,
-                        colors = SliderDefaults.colors(
-                            thumbColor = MaterialTheme.colorScheme.primary,
-                        ),
-                        thumbSize = DpSize(14.dp, 14.dp),
-                    )
-                },
-                track = { sliderState ->
-                    val activeColor = MaterialTheme.colorScheme.primary
-                    val inactiveColor = MaterialTheme.colorScheme.surfaceVariant
-                    Canvas(modifier = Modifier.fillMaxWidth().height(4.dp)) {
-                        val centerY = size.height / 2f
-                        drawLine(
-                            color = inactiveColor,
-                            start = Offset(0f, centerY),
-                            end = Offset(size.width, centerY),
-                            strokeWidth = size.height,
-                            cap = StrokeCap.Round,
-                        )
-                        val activeEnd = size.width * sliderState.coercedValueAsFraction
-                        if (activeEnd > 0f) {
-                            drawLine(
-                                color = activeColor,
-                                start = Offset(0f, centerY),
-                                end = Offset(activeEnd, centerY),
-                                strokeWidth = size.height,
-                                cap = StrokeCap.Round,
-                            )
-                        }
-                    }
-                },
-            )
-            Text("拆分顺序", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SPLIT_ORDER_OPTIONS.forEach { (rightToLeft, label) ->
-                    FilterChip(
-                        selected = rightToLeft == splitRightToLeft,
-                        onClick = { onSplitOrderChange(rightToLeft) },
-                        label = {
-                            Text(label, maxLines = 1, style = MaterialTheme.typography.labelMedium)
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChapterStepIcon(previous: Boolean) {
+internal fun ChapterStepIcon(previous: Boolean) {
     val color = LocalContentColor.current
     Canvas(Modifier.size(22.dp)) {
         val strokeWidth = 2.dp.toPx()
@@ -2087,7 +1858,7 @@ private fun ReadingDirection.label(): String = when (this) {
     ReadingDirection.RightToLeft -> "从右到左"
 }
 
-private fun DecodeStrategy.label(): String = when (this) {
+internal fun DecodeStrategy.label(): String = when (this) {
     DecodeStrategy.Sampled -> "采样解码"
     DecodeStrategy.Region -> "区域解码"
 }

@@ -557,9 +557,80 @@ class ReaderScreenTest {
             )
         }
 
-        composeRule.onNodeWithText("从右到左").performClick()
+        // The toolbar is hidden until a long press; the direction selector only exists while it is up.
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            advanceEventTime(1_100)
+            up()
+        }
+        composeRule.onNodeWithTag("reader-tool-overlay").assertIsDisplayed()
+
+        composeRule.onNodeWithText("右→左").performClick()
 
         assertEquals(ReadingDirection.RightToLeft, requested)
+    }
+
+    @Test
+    fun splitPanelStaysClosedUntilAskedFor() {
+        var splitToggled = false
+        composeRule.setContent {
+            ReaderScreen(
+                state = ReaderUiState(
+                    chapterTitle = "当前话",
+                    pages = pages,
+                    currentChapterPageCount = pages.size,
+                    status = ReaderStatus.Ready,
+                ),
+                onAction = { if (it is ReaderAction.ToggleSplit) splitToggled = true },
+                onBack = {},
+            )
+        }
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            advanceEventTime(1_100)
+            up()
+        }
+        composeRule.onNodeWithTag("reader-tool-overlay").assertIsDisplayed()
+
+        // The bar is compact by default: the split switch and the tuning are not composed yet.
+        composeRule.onAllNodesWithTag("reader-split-switch").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("reader-split-tuning").assertCountEquals(0)
+
+        composeRule.onNodeWithTag("reader-split-toggle").performClick()
+        composeRule.onNodeWithTag("reader-split-switch").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("reader-split-tuning").assertCountEquals(0)
+
+        composeRule.onNodeWithTag("reader-split-tuning-toggle").performClick()
+        composeRule.onNodeWithTag("reader-split-tuning").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("reader-split-switch").performClick()
+        assertTrue(splitToggled)
+    }
+
+    @Test
+    fun splitPanelReportsWhenTheChapterHasNoDoublePages() {
+        composeRule.setContent {
+            ReaderScreen(
+                state = ReaderUiState(
+                    chapterTitle = "当前话",
+                    pages = pages,
+                    currentChapterPageCount = pages.size,
+                    status = ReaderStatus.Ready,
+                    splitEnabled = true,
+                    splitPageCount = 0,
+                ),
+                onAction = {},
+                onBack = {},
+            )
+        }
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            advanceEventTime(1_100)
+            up()
+        }
+        composeRule.onNodeWithTag("reader-split-toggle").performClick()
+        // The line that was missing before: the panel says why nothing on screen changed.
+        composeRule.onNodeWithText("本章没有跨页").assertIsDisplayed()
     }
 
     @Test
@@ -740,7 +811,15 @@ class ReaderScreenTest {
             )
         }
 
-        composeRule.onNodeWithText("1 / 3").assertIsDisplayed()
+        // The toolbar is hidden until a long press, so its page indicator is not on screen yet.
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            advanceEventTime(1_100)
+            up()
+        }
+        composeRule.onNodeWithText("1 / 3 页").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput { click(center) }
+        composeRule.onAllNodesWithTag("reader-tool-overlay").assertCountEquals(0)
         val pagedVerticalList = composeRule.onNode(hasScrollAction())
         pagedVerticalList.assertIsDisplayed()
         pagedVerticalList.performTouchInput { swipeUp() }
@@ -759,9 +838,16 @@ class ReaderScreenTest {
         }
         assertEquals(0, state.value.currentPageIndex)
 
-        composeRule.onNodeWithText("竖向").performClick()
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            advanceEventTime(1_100)
+            up()
+        }
+        composeRule.onNodeWithText("纵向").performClick()
         composeRule.waitForIdle()
         assertEquals(ReadingDirection.Vertical, state.value.direction)
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput { click(center) }
+        composeRule.onAllNodesWithTag("reader-tool-overlay").assertCountEquals(0)
         val verticalList = composeRule.onNode(hasScrollAction())
         repeat(20) {
             if (state.value.currentPageIndex == 0) {
