@@ -386,6 +386,62 @@ class ReaderZoomStateTest {
         assertEquals(2f, state.scale)
     }
 
+    @Test fun `zoom refresh corrects from the clamped landing instead of the tap point`() = runBlocking {
+        val tap = Offset(50f, 60f)
+        val state = ReaderZoomState()
+        val clock = ManualFrameClock()
+        var currentViewport = ZoomViewport(0f, layoutRevision = 0)
+        // The strip is short, so the first landing is clamped to 90 rather than the tap's 60.
+        var refreshedScreenY = 90f
+        var gestureAtPreScroll = Float.NaN
+        val committed = mutableListOf<ZoomCommitPlan>()
+        var prefetchCount = 0
+        val firstDecode = CompletableDeferred<Unit>()
+        val refreshedDecode = CompletableDeferred<Unit>()
+
+        val job = launch(clock) {
+            state.animateToggleZoom(
+                tap = tap,
+                viewport = viewport,
+                readViewport = { currentViewport },
+                resolveY = { _, _, _ -> ZoomVerticalLanding(scrollY = 0f, screenY = refreshedScreenY) },
+                preScroll = {
+                    gestureAtPreScroll = state.gestureOffsetY
+                    committed += it
+                },
+                prefetch = {
+                    prefetchCount++
+                    listOf(if (prefetchCount == 1) firstDecode else refreshedDecode)
+                },
+            )
+        }
+
+        // The 250 ms tween ends with endY derived from screenY=90:
+        // endY = 90 - 50 - (60 - 50) * 2 = 20.
+        listOf(0L, 16L, 500L).forEach { clock.tick(it * 1_000_000L); yield() }
+        assertEquals(1, prefetchCount)
+        assertTrue(gestureAtPreScroll.isNaN())
+
+        // A page resolves and the clamped landing moves to 70 while the tween is parked.
+        currentViewport = ZoomViewport(12f, layoutRevision = 1)
+        refreshedScreenY = 70f
+        firstDecode.complete(Unit)
+        yield()
+        assertEquals(2, prefetchCount)
+        refreshedDecode.complete(Unit)
+        yield()
+
+        // Drive the 100 ms landing adjustment to completion.
+        listOf(600L, 700L, 800L).forEach { clock.tick(it * 1_000_000L); yield() }
+        job.join()
+
+        // Correct correction is 70 - 90 = -20, leaving gestureOffsetY at 0. Subtracting tap.y
+        // instead would add +10 and leave that residual jump visible at the commit (U-54).
+        assertEquals(0f, gestureAtPreScroll, 0.01f)
+        assertEquals(listOf(0f), committed.map { it.targetScrollYPx })
+        assertEquals(2f, state.scale)
+    }
+
     @Test fun `cancelling the zoom during the prefetch await leaves the transient uncommitted`() {
         runBlocking {
             // A prefetch that never completes pins the animation in the await right before the

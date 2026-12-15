@@ -2,6 +2,23 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-54 双击放大落点补偿基准错误（DONE）
+
+- 用户反馈：更新 U-52 后双击放大时内容仍会往上跳一下，怀疑是新漫画页加载导致。
+- 根因（`ReaderZoomState.animateToggleZoom`）：
+  - U-52 在放大动画结束后重规划落点时，用 `landing.screenY - tap.y` 补偿 transient 变换。但动画的 `endY` 来自**初始** plan，动画结束时 tap 点内容实际停在旧 `landing.screenY`；只有滚动未被 clamp 时它才等于 `tap.y`。
+  - 当 strip 较短或视口位于列表首尾、落点被滚动边界 clamp 时，旧落点不等于 tap 点，补偿少算/多算一截，提交瞬间出现可见跳变；视口连续变化时误差累积。
+  - U-52 的回归用例把 `resolveY` 固定为 `screenY = anchorY`，恰好绕开 clamp 场景，因此没有拦住。
+- 改动：新增 `displayedScreenY` 记录当前 transient 下 tap 内容的真实屏幕落点（初值为初始 landing），补偿改为 `landing.screenY - displayedScreenY`，每次补偿后更新基准，连续刷新不再累积误差。
+- 测试（断言真实运行）：`ReaderZoomStateTest` 新增 `zoom refresh corrects from the clamped landing instead of the tap point`：初始落点 clamp 到 90（tap=60），页面解析后落点变为 70，断言 preScroll 时 `gestureOffsetY` 为 0（旧实现得到 30）。
+- 验证（JDK 17，`--no-daemon --max-workers=2`）：
+  - `:feature:reader:testDebugUnitTest` BUILD SUCCESSFUL。XML 实测 6 套件 84 项，0 失败 0 错误（ViewModel 41、ZoomState 22、TapTarget 6、SplitSummary 7、OffsetWindow 5、Timer 3）。
+  - `:app:assembleDebug` BUILD SUCCESSFUL；`:feature:reader:compileDebugAndroidTestKotlin` BUILD SUCCESSFUL。
+  - `:app:assembleRelease`（`--no-configuration-cache`）BUILD SUCCESSFUL，Release Lint Vital 与 `verifyReleaseApk` 通过。`apksigner verify --print-certs` 的 SHA-256 与 `signing/release-cert.sha256` 一致；`aapt dump badging` 确认包名 `dev.veneranative`、版本 2.14.1 / 2014001。发布见 [v2.14.1](https://github.com/lwtor/venera-native/releases/tag/v2.14.1)。
+  - 改动文件 `git ls-files --eol` 全部 `w/lf`。
+- 决策：纯兼容性修复，按 AGENTS.md §8.0 递增 PATCH 至 **2.14.1**（versionCode 2_014_001）。缩放落点语义仍属 ADR-0004 §11 范畴，本次只修正实现，未新增 ADR。
+- 已知限制：真机动画效果待用户验收。本次只修正补偿基准，未改变双击 250ms 动画期间不检查视口的时序；页面若在动画中途加载，仍会等动画结束后再补偿。
+
 ## U-53 阅读器工具栏重设计与跨页拆分反馈修复（DONE）
 
 - 用户反馈：长按工具栏不好用；跨页拆分点了没反应，要拖"冗余的比例"、反复上下滑才能看到拆分结果。用户确认按完整重设计执行。
@@ -863,7 +880,7 @@
 ## 当前状态
 
 - Venera Native 是兼容 Venera 漫画源生态的非官方 Android 原生阅读器。模块职责见 [架构文档](ARCHITECTURE.md)。
-- 应用版本：2.14.0（versionCode 2014000），对应 U-53；2.13.13 是上一个正式发布版本。
+- 应用版本：2.14.1（versionCode 2014001），对应 U-54；2.14.0 是上一个正式发布版本。
 - 上一功能交付：1.9.11 应用内更新。正式 APK 构建和签名证书核对通过；Release Lint 报告 13 项依赖有新版可用，依赖升级留待单独任务。
 - 来源兼容性：支持二进制响应、图片 Hook URL 改写和有序章节结果；飞翔实时封面检测及相关 Android UI 未单独复验。
 - 应用内更新的设备端完整升级、授权返回及后台下载行为仍需设备复验；不能将构建或 JVM 测试等同于真机验收。

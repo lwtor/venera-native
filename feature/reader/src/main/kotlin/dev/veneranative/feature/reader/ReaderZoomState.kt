@@ -210,6 +210,10 @@ class ReaderZoomState {
         var landing = planLanding(targetScale, tap, viewport, plannedViewport.scrollY, resolveY)
         var jobs = prefetch(landing.plan)
         var refreshed = false
+        // Where the tapped content actually sits once the tween ends. endY is derived from the
+        // initial landing, so a refreshed landing must be corrected from this baseline — not from
+        // tap.y, which differs whenever the list clamped the previous landing (U-54).
+        var displayedScreenY = landing.screenY
 
         suspend fun prepareLanding() {
             while (true) {
@@ -225,16 +229,19 @@ class ReaderZoomState {
                 jobs.awaitAllCancellable()
                 if (readViewport() != plannedViewport) continue
                 if (refreshed && !rebasing) {
-                    // At the new scroll limit, the currently visible point may no longer be able
-                    // to land under the tap. Ease to the reachable edge before exchanging layouts.
-                    val correction = landing.screenY - tap.y
+                    // At the new scroll limit the visible point may no longer land under the tap.
+                    // Ease from where the content actually is to the reachable edge before the
+                    // layout exchange. Subtracting tap.y here leaves a residual jump whenever the
+                    // previous landing was itself clamped, and accumulates across refreshes (U-54).
+                    val correction = landing.screenY - displayedScreenY
                     if (abs(correction) > 1f) {
                         Animatable(gestureOffsetY).animateTo(
                             targetValue = gestureOffsetY + correction,
                             animationSpec = tween(LANDING_ADJUSTMENT_MILLIS, easing = FastOutSlowInEasing),
                         ) { gestureOffsetY = value }
-                        if (readViewport() != plannedViewport) continue
                     }
+                    displayedScreenY = landing.screenY
+                    if (readViewport() != plannedViewport) continue
                 }
                 return
             }
