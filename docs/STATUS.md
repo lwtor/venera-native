@@ -2,6 +2,21 @@
 
 本文件记录当前交付与验证情况。所有后续开发任务由用户指定，不从历史计划中自动选择任务。
 
+## U-55 双击偶发翻页与自动加载上一章跳到上一章首页（DONE）
+
+- 用户反馈：阅读页双击有时跳到下一页；上滑到本章顶部再往上滑，会跳到上一章第一页顶部，期望落在上一章最后一页的底部。
+- 根因（在 v2.14.1 代码上核实）：
+  - `detectReaderTapGestures` 用 `touchSlop` 判定双击第二下的落点与释放位置。第二下轻微漂移时 `onPanStart` 在 `!zoomState.isZoomed` 分支返回 `null`，手势被标记 canceled 且不消费指针流，交给子 `HorizontalPager` / `LazyColumn` 后变成翻页或 fling。
+  - `ContinuousPages` 依赖 LazyColumn 在头部插入时的锚点保持，但头部插入后 `firstVisibleItemIndex` 仍为 0，直接落在上一章第一页顶部；此时 `canScrollBackward == false` 还会再次触发 `onChapterStartReached()` 级联预加载。
+- 改动：
+  - 双击引入 `doubleTapSlop = touchSlop * 2.5`：放宽第二次点击的落点与释放容差，并在双击候选的第二下吸收 `touchSlop..doubleTapSlop` 之间的轻微滑动（消费事件），不交给子分页器/列表。
+  - `ContinuousPages` 通过 `firstPageRef` 变化且 `currentChapterStartIndex > 0` 识别自动 prepend，新增纯函数 `previousChapterBoundaryScroll` 将章节交界置于视口中央（上一章最后一页底部在上方、当前章从下方衔接），用 `requestScrollToItem` 应用；`suppressStartReached` 抑制该次滚动误触发 `onChapterStartReached`。
+- 验证：
+  - `bash gradlew :feature:reader:testDebugUnitTest :feature:reader:compileDebugKotlin :feature:reader:compileDebugAndroidTestKotlin --console=plain --no-daemon --max-workers=2` — BUILD SUCCESSFUL；`ReaderZoomStateTest` 新增 `previous chapter boundary scroll lands on the end of the prepended chapter`；androidTest 新增 `doubleTapWithSmallDriftZoomsWithoutTurningThePage`（仅编译）。
+  - `git diff --check` — PASS。
+- 已知限制/风险：未在真机走查双击与上一章衔接手感（本机 `adb devices` 无设备）；待用户安装 2.14.2 验收。
+- 决策：纯兼容性修复，版本升至 **2.14.2**（versionCode 2_014_002）。
+
 ## U-54 双击放大落点补偿基准错误（DONE）
 
 - 用户反馈：更新 U-52 后双击放大时内容仍会往上跳一下，怀疑是新漫画页加载导致。

@@ -495,6 +495,24 @@ internal fun zoomScrollTarget(
 }
 
 /**
+ * Scroll target that places the boundary between an auto-prepended previous chapter and the
+ * current one at the middle of the viewport: the bottom of the previous chapter's last page sits
+ * above the boundary and the current chapter starts below it. Returns null when there is no item
+ * belonging to the previous chapter.
+ */
+internal fun previousChapterBoundaryScroll(
+    currentChapterStartItem: Int,
+    itemHeightsPx: List<Float>,
+    contentPaddingPx: Float,
+    viewportHeightPx: Float,
+): Pair<Int, Int>? {
+    val lastPreviousItem = currentChapterStartItem - 1
+    if (lastPreviousItem !in itemHeightsPx.indices) return null
+    val boundaryY = itemHeightsPx.take(lastPreviousItem + 1).sum() - viewportHeightPx / 2f
+    return zoomScrollTarget(boundaryY, itemHeightsPx, contentPaddingPx, viewportHeightPx)
+}
+
+/**
  * The absolute content offset of the list viewport, in the current (committed-scale) layout.
  *
  * `LazyListItemInfo.offset` is a *content-area relative* coordinate (foundation ≥ 1.12, U-47): the

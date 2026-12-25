@@ -162,12 +162,16 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
         var pendingTapJob: Job? = null
         val doubleTapWindowMillis = viewConfiguration.doubleTapTimeoutMillis + DOUBLE_TAP_EVENT_GRACE_MILLIS
         val singleTapSettleMillis = doubleTapWindowMillis + SINGLE_TAP_CALLBACK_GRACE_MILLIS
+        // Real double taps drift a few pixels between the two touches. Using touchSlop here splits
+        // them into two single taps and hands the second pointer stream to the child pager/list,
+        // which turns the double tap into a page turn (paged mode) or a fling (continuous mode).
+        val doubleTapSlop = viewConfiguration.touchSlop * DOUBLE_TAP_SLOP_FACTOR
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             handler.onPress?.invoke()
             val firstTapCandidate = pendingTap?.takeIf { (position, releasedAt) ->
                 down.uptimeMillis - releasedAt in 0..singleTapSettleMillis &&
-                    (down.position - position).getDistance() <= viewConfiguration.touchSlop
+                    (down.position - position).getDistance() <= doubleTapSlop
             }
             val isDoubleTapCandidate = firstTapCandidate != null &&
                 down.uptimeMillis - firstTapCandidate.second <= doubleTapWindowMillis
@@ -241,6 +245,13 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
                             val distance = change.position - down.position
                             val length = distance.getDistance()
                             if (length > viewConfiguration.touchSlop) {
+                                if (isDoubleTapCandidate && length <= doubleTapSlop) {
+                                    // Second tap of a double tap: absorb the drift so the child
+                                    // pager cannot claim the pointer stream as a page turn.
+                                    change.consume()
+                                    previousPositions = mapOf(down.id to change.position)
+                                    continue
+                                }
                                 val startedPan = handler.onPanStart?.invoke(change.position)
                                 if (startedPan == null) {
                                     canceled = true
@@ -262,7 +273,7 @@ private suspend fun PointerInputScope.detectReaderTapGestures(
             if (!canceled && releasedAt != null) {
                 val previousTap = pendingTap
                 val isDoubleTap = isDoubleTapCandidate && previousTap != null &&
-                    (releasedAt - previousTap.first).getDistance() <= viewConfiguration.touchSlop
+                    (releasedAt - previousTap.first).getDistance() <= doubleTapSlop
                 if (isDoubleTap) {
                     pendingTapJob?.cancel()
                     pendingTapJob = null
@@ -303,6 +314,7 @@ private fun preferredNextPage(currentPage: Int, direction: ReadingDirection): In
 
 private const val DOUBLE_TAP_EVENT_GRACE_MILLIS = 120L
 private const val SINGLE_TAP_CALLBACK_GRACE_MILLIS = 80L
+private const val DOUBLE_TAP_SLOP_FACTOR = 2.5f
 private const val TOOLBAR_LONG_PRESS_MILLIS = 1_000L
 
 
@@ -898,13 +910,19 @@ private fun ContinuousPages(
 ) {
     val zoomState = rememberReaderZoomState()
     val layouts = rememberZoomLayouts(state.pages, viewport, decoder)
-    val items = layouts.at(zoomState.scale).items
+    val layout = layouts.at(zoomState.scale)
+    val items = layout.items
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = items.indexOfFirst { it.page.index == state.currentPageIndex }.coerceAtLeast(0),
     )
     val latestItems by rememberUpdatedState(items)
     val latestJump by rememberUpdatedState(state.pageJump)
     var appliedJump by remember(listState) { mutableStateOf(state.pageJump) }
+    // Set when a previous chapter is auto-prepended above the visible page, so the resulting
+    // boundary scroll is not mistaken for the user reaching the top of the list again.
+    var suppressStartReached by remember { mutableStateOf(false) }
+    var lastFirstPageRef by remember { mutableStateOf<String?>(null) }
+    val firstPageRef = state.pages.firstOrNull()?.imageRef
     // SideEffect keeps the resolver's closure fresh every composition without restarting gestures.
     SideEffect {
         pageHitTester.resolve = { y ->
@@ -942,9 +960,34 @@ private fun ContinuousPages(
             if (scrolling) userScrollStarted = true
             // Keep restored progress until the user starts moving the list.
             if (!userScrollStarted || page == null) return@collect
+            if (suppressStartReached) {
+                if (!scrolling) suppressStartReached = false
+                return@collect
+            }
             if (!canScrollBackward) onChapterStartReached()
             onAction(ReaderAction.PageShown(page))
         }
+    }
+    LaunchedEffect(firstPageRef, state.currentChapterStartIndex) {
+        val previousFirst = lastFirstPageRef
+        lastFirstPageRef = firstPageRef
+        // Preserving the visible page keeps currentChapterStartIndex > 0; an explicit "previous
+        // chapter" toolbar action resets it to 0 and uses pageJump instead.
+        val isAutoPrepend = previousFirst != null && firstPageRef != previousFirst &&
+            state.currentChapterStartIndex > 0
+        if (!isAutoPrepend) return@LaunchedEffect
+        suppressStartReached = true
+        // LazyColumn keeps its numeric firstVisibleItemIndex when items are inserted at the head,
+        // which would land on the first page of the newly inserted chapter. Anchor explicitly on
+        // the chapter boundary instead: the last page of the previous chapter shows its bottom
+        // above the boundary, and the current chapter starts below it.
+        val currentStartItem = items.indexOfFirst { it.page.index == state.currentChapterStartIndex }
+        previousChapterBoundaryScroll(
+            currentChapterStartItem = currentStartItem,
+            itemHeightsPx = layout.strip.itemHeights,
+            contentPaddingPx = layout.strip.contentPaddingPx,
+            viewportHeightPx = viewport.heightPx.toFloat(),
+        )?.let { (index, offset) -> listState.requestScrollToItem(index, offset) }
     }
     LaunchedEffect(state.pageJump) {
         val jump = state.pageJump ?: return@LaunchedEffect

@@ -488,6 +488,15 @@ class ReaderZoomStateTest {
             assertFalse(state.isZoomed)
         }
     }
+
+    @Test
+    fun `previous chapter boundary scroll lands on the end of the prepended chapter`() {
+        val heights = listOf(200f, 300f, 400f)
+        // Previous chapter occupies items 0..1; the current chapter starts at item 2.
+        assertEquals(1 to 250, previousChapterBoundaryScroll(2, heights, 8f, 100f))
+        assertNull(previousChapterBoundaryScroll(0, heights, 8f, 100f))
+        assertNull(previousChapterBoundaryScroll(-1, heights, 8f, 100f))
+    }
 }
 
 /** Frame clock that advances only when the test ticks it, making the tween deterministic. */

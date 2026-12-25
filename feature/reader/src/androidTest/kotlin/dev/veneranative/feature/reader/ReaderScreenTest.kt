@@ -179,6 +179,36 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun doubleTapWithSmallDriftZoomsWithoutTurningThePage() {
+        val shownPages = mutableListOf<Int>()
+        composeRule.setContent {
+            ReaderScreen(
+                state = ReaderUiState(
+                    chapterTitle = "当前话",
+                    pages = pages,
+                    currentChapterPageCount = pages.size,
+                    direction = ReadingDirection.LeftToRight,
+                    status = ReaderStatus.Ready,
+                ),
+                onAction = { if (it is ReaderAction.PageShown) shownPages += it.index },
+                onBack = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("reader-canvas").performTouchInput {
+            down(center)
+            up()
+            advanceEventTime(80)
+            down(center + Offset(12f, 0f))
+            moveBy(Offset(6f, 0f))
+            up()
+        }
+
+        composeRule.onNodeWithTag("reader-zoomed").assertIsDisplayed()
+        assertTrue(shownPages.all { it == 0 })
+    }
+
+    @Test
     fun secondTapDownCancelsSingleTapEvenWhenReleasePassesDoubleTapTimeout() {
         composeRule.setContent {
             ReaderScreen(
